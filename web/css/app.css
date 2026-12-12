@@ -210,6 +210,7 @@ svg.icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentCol
 .cm-scroller { font-family: var(--mono) !important; line-height: var(--line-height) !important; }
 .anim .cm-cursor { transition: left .07s var(--ease), top .07s var(--ease); }
 .cm-fw-entry { color: var(--s-function); }
+.cm-fw-ghost { color: #6b6b6b; pointer-events: none; }
 .cm-fw-entry-value { color: var(--s-string); }
 .cm-lintRange-error { background: none !important; text-decoration: underline wavy var(--err); text-decoration-skip-ink: none; text-underline-offset: 3px; }
 .cm-lintRange-warning { background: none !important; text-decoration: underline wavy var(--warn); text-decoration-skip-ink: none; text-underline-offset: 3px; }

@@ -1,11 +1,12 @@
 [package]
 name = "solenoid"
 author = "polymorphia"
-version = "2.2.0"
+version = "2.4"
 description = "A smart IDE for Flywheel and general development, in a window or the browser"
 main = "solenoid.fw"
 license = "MIT"
 exclude = ["tests/*", "tools/*", ".gitignore"]
+icon = "icon.png"
 
 [dependencies]
 driveshaft = "polymorphia.driveshaft=^1.1"

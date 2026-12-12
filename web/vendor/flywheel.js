@@ -15,12 +15,18 @@
  */
 (function (root) {
 "use strict";
+// This interpreter's version, and the Flywheel version whose semantics it follows
+// (the __version__ and __flywheel__ built-in names).
+const VERSION_NUMBER = "2.17", LANGUAGE_VERSION = "2.35";
 
 /* =========================================================================================
  * errors and control signals
  * ========================================================================================= */
 class FwError { constructor(type, message) { this.type = type; this.message = message; } get name() { return this.type; } }
-class FwThrow { constructor(value) { this.value = value; } }          // a Flywheel exception in flight
+let activeInterp = null;  // the interpreter running now: a thrown error records its traceback
+class FwThrow {           // a Flywheel exception in flight
+  constructor(value) { this.value = value; this.trace = activeInterp ? activeInterp.traceFor(value) : null; }
+}
 class CompileError extends Error {
   constructor(msg, line, col) { super(msg); this.line = line; this.col = col; }
 }
@@ -38,12 +44,14 @@ const ERROR_TYPES = ["Error", "RuntimeError", "FileError", "InputError", "Proces
  * ========================================================================================= */
 const KEYWORDS = new Set(("if else while do for in end break continue return try catch finally throw and or not " +
   "var const function returns class component interface enum extends implements match case import as is this " +
-  "attr super null true false defer readonly elements which unless").split(" "));
-const OPS = ["..<", "//=", "..", "//", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "=>", "??",
-  "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "?", "\\"];
+  "attr super null true false defer readonly elements which unless otherwise").split(" "));
+const OPS = ["..<", "//=", "**=", "..", "//", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "=>", "??",
+  ".=", "**", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "?", "@", "\\"];
 // a line ending in one of these continues onto the next line
-const CONTINUES = new Set(["+", "-", "*", "/", "//", "%", "==", "!=", "<=", ">=", "and", "or", "??", "..", "..<",
-  "=", "+=", "-=", "*=", "/=", "//=", "%=", "=>", ",", "\\", "not"]);
+const CONTINUES = new Set(["+", "-", "*", "/", "//", "%", "==", "!=", "<=", ">=", "and", "or", "otherwise", "..", "..<",
+  "=", "+=", "-=", "*=", "/=", "//=", "%=", "**", "**=", ".=", "=>", ",", "\\", "not"]);
+// `<vector3 x=1 y=2 z=3>` is a vector value, written like a void element
+const VECTOR_TAG = /^vector[234]$/;
 const VOID_TAGS = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
 const BOOL_ATTRS = new Set(("allowfullscreen async autofocus autoplay checked controls default defer disabled " +
   "formnovalidate hidden inert ismap itemscope loop multiple muted nomodule novalidate open playsinline readonly " +
@@ -128,8 +136,20 @@ function tokenize(S, start, stop) {
     }
     if (c === '"') { const r = lexString(S, i, '"'); push("str", r.parts, i, r.end); i = r.end; continue; }
     if (c === "'") { const r = lexChar(S, i); push("char", r.v, i, r.end); i = r.end; continue; }
+    // `x++` / `x--` (after a name, `)` or `]`, ending the statement) and `++x` / `--x` (starting a
+    // statement) are increments; elsewhere `--` stays two minus signs (`a--b`)
+    if ((c === "+" || c === "-") && src[i + 1] === c) {
+      const after = i + 2 < src.length ? src[i + 2] : "\n", lt = last();
+      const ends = /[ \t\r\n;#]/.test(after);
+      const postfix = lt && !spaceBefore && ends && (lt.t === "id" || (lt.t === "op" && (lt.v === ")" || lt.v === "]")));
+      const prefix = (!lt || lt.t === "nl" || (lt.t === "kw" && (lt.v === "do" || lt.v === "else"))) && isIdStart(after);
+      if (postfix || prefix) { push("op", c + c, i, i + 2); i += 2; continue; }
+    }
     let op = null;
     for (const o of OPS) if (src.startsWith(o, i)) { op = o; break; }
+    // `a..<b` is a half-open range, but `a..<vector2 1 2>` is `..` before a vector: `..<` takes
+    // integers, and a vector tag after it can only start markup
+    if (op === "..<" && /^vector[234][\s>\/]/.test(src.slice(i + 3, i + 11))) op = "..";
     if (!op) throw S.err(`unexpected character '${c}'`, i);
     if (op === "(" || op === "[" || op === "{") depth++;
     if (op === ")" || op === "]" || op === "}") depth--;
@@ -233,8 +253,20 @@ function lexMarkup(S, i) {
   for (;;) {
     while (/\s/.test(src[j] || "")) j++;
     if (j >= src.length) throw S.err(`unterminated <${tag}>`, s0);
-    if (src.startsWith("/>", j)) { return { node: { k: "El", tag, attrs, children: [], off: s0 }, end: j + 2 }; }
+    if (src.startsWith("/>", j)) { return { node: { k: "El", tag: plainTag(tag), attrs, children: [], off: s0 }, end: j + 2 }; }
     if (src[j] === ">") { j++; break; }
+    // A vector's components may be given in order: <vector3 1 2.5 {z}>, kept under the name ""
+    if (VECTOR_TAG.test(tag) && /[{+\-.0-9]/.test(src[j])) {
+      if (src[j] === "{") {
+        const r = tokenize(S, j + 1, true);
+        r.toks.push({ t: "eof", v: "", s: r.end, e: r.end });
+        attrs.push({ name: "", v: { k: "Toks", toks: r.toks, off: j } }); j = r.end + 1;
+      } else {
+        let q = j; while (q < src.length && !/[\s>]/.test(src[q]) && !src.startsWith("/>", q)) q++;
+        attrs.push({ name: "", v: { k: "Parts", parts: [src.slice(j, q)] } }); j = q;
+      }
+      continue;
+    }
     if (src[j] === "{") {   // {expr} spread is not supported; treat as error
       throw S.err("expected attribute name", j);
     }
@@ -257,10 +289,13 @@ function lexMarkup(S, i) {
       }
     } else attrs.push({ name, v: null });
   }
-  if (VOID_TAGS.has(tag) || S.voids.has(tag)) return { node: { k: "El", tag, attrs, children: [], off: s0 }, end: j };
-  const r = lexChildren(S, j, tag, tag === "style" || tag === "script");
-  return { node: { k: "El", tag, attrs, children: r.children, off: s0 }, end: r.end, implicit: r.implicit };
+  const bare = plainTag(tag);
+  if (VOID_TAGS.has(bare) || S.voids.has(tag) || VECTOR_TAG.test(tag)) return { node: { k: "El", tag: bare, attrs, children: [], off: s0 }, end: j };
+  const r = lexChildren(S, j, tag, bare === "style" || bare === "script");
+  return { node: { k: "El", tag: bare, attrs, children: r.children, off: s0 }, end: r.end, implicit: r.implicit };
 }
+// `<html.h1>` after `import html` (and `<svg.circle>`) is the plain element
+function plainTag(tag) { return /^(html|svg)\.[a-z]/.test(tag) ? tag.slice(tag.indexOf(".") + 1) : tag; }
 // tags of the elements enclosing the one being read: an enclosing closing tag also ends an
 // element written without one (a void tag or component, `<conf key="a">`)
 const markupAncestors = [];
@@ -310,13 +345,124 @@ function lexChildren(S, j, tag, raw) {
 /* =========================================================================================
  * parser
  * ========================================================================================= */
+// `a:b` (a slice, or a class's `operator :`) binds looser than everything but comparisons;
+// `a ** b` tighter than unary minus on its left (-2 ** 2 is -4), and right associative
 const BIN = {
-  "or": 1, "and": 2, "==": 3, "!=": 3, "<": 4, "<=": 4, ">": 4, ">=": 4, "in": 4, "is": 4,
-  "??": 5, "..": 6, "..<": 6, "+": 7, "-": 7, "*": 8, "/": 8, "//": 8, "%": 8, "as": 9,
+  "or": 1, "and": 2, "==": 3, "!=": 3, "<": 4, "<=": 4, ">": 4, ">=": 4, "in": 4, "is": 4, ":": 5,
+  "otherwise": 6, "..": 7, "..<": 7, "+": 8, "-": 8, "*": 9, "/": 9, "//": 9, "%": 9, "as": 10, "**": 11,
 };
 const UNIT_NUMBERS = new Set("int float double i8 i16 i32 i64 u8 u16 u32 u64 f32 f64".split(" "));
 const PRIM_TYPES = new Set("int float double string bool char void element fragment i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 any".split(" "));
-const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "//=", "%="]);
+const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "//=", "%=", "**="]);
+
+/* =========================================================================================
+ * diagnostics: tracebacks and compile errors with source excerpts, as the Flywheel compiler and
+ * Flywheel Lite print them
+ *
+ *   Flywheel runtime error: NumericError: integer division by zero
+ *     at main.fw:2:14 in divide
+ *       2 | return a // b
+ *         |        ~~^^~~
+ *
+ * A report is a plain object (it crosses postMessage): { kind: "runtime" | "compile", type,
+ * message, frames: [{ file, fn, line, col, sline, scol, eline, ecol, text }], omitted, omittedAt }.
+ * line:col is the failing node itself (an operator, a member, a call), sline:scol..eline:ecol
+ * (end exclusive) its whole expression; columns count from 1; `text` is the source line.
+ * ========================================================================================= */
+const TRACE_FRAMES = 64;
+function frameOf(node, fn) {
+  const S = node && node.$S;
+  if (!S) return { file: "main.fw", fn, line: node && node.line || 0, col: 0, sline: 0, scol: 0, eline: 0, ecol: 0, text: "" };
+  const at = S.pos(node.f0 !== undefined ? node.f0 : node.s0), a = S.pos(node.s0), b = S.pos(node.e0);
+  return { file: S.name, fn, line: at.line, col: at.col, sline: a.line, scol: a.col, eline: b.line, ecol: b.col, text: lineText(S.text, at.line) };
+}
+function lineText(text, line) {
+  if (!text) return "";
+  let start = 0;
+  for (let l = 1; l < line; l++) { const nl = text.indexOf("\n", start); if (nl < 0) return ""; start = nl + 1; }
+  const nl = text.indexOf("\n", start);
+  return text.slice(start, nl < 0 ? text.length : nl).replace(/\r$/, "");
+}
+function compileReport(e, name, src) {
+  return { kind: "compile", type: "", message: e.message, frames: [{ file: name, fn: "", line: e.line || 0, col: e.col || 1, sline: 0, scol: 0, eline: 0, ecol: 0, text: lineText(src, e.line) }], omitted: 0, omittedAt: 0 };
+}
+// The end (exclusive, 0-based) of the token at `at`: a name or number, a quoted literal, or operator characters.
+function tokenEnd(s, at) {
+  if (at >= s.length) return at + 1;
+  const c = s[at];
+  let e = at + 1;
+  if (/[\p{L}\p{N}_]/u.test(c)) { while (e < s.length && (/[\p{L}\p{N}_]/u.test(s[e]) || (/\d/.test(c) && s[e] === "."))) e++; }
+  else if (c === '"' || c === "'") { while (e < s.length && s[e] !== c) e += s[e] === "\\" ? 2 : 1; e = Math.min(e + 1, s.length); }
+  else if ("+-*/%=<>!&|^~?:.".includes(c)) { while (e < s.length && e < at + 3 && "+-*/%=<>!&|^~?:.".includes(s[e])) e++; }
+  return e;
+}
+// The marked parts of a frame's source line (indentation removed): { line, before, span: [pre, focus, post], after }
+// with `~` under pre/post and `^` under focus (all `^` when the node starts its expression).
+function excerptParts(f) {
+  const raw = (f.text || "").replace(/\s+$/, "");
+  const ind = raw.length - raw.replace(/^[ \t]+/, "").length;
+  if (!f.text || ind === raw.length || !f.line) return null;
+  const n = raw.length;
+  let focus = Math.min(Math.max(f.col > 0 ? f.col - 1 : ind, ind), n), start, end;
+  if (f.eline > 0) {
+    start = f.sline < f.line ? ind : f.sline === f.line && f.scol > 0 ? f.scol - 1 : focus;
+    end = f.eline > f.line ? n : f.ecol > 0 ? f.ecol - 1 : n;
+  } else { start = focus; end = tokenEnd(raw, focus); }
+  start = Math.max(start, ind);
+  if (focus < start || focus >= end) start = Math.min(start, focus);
+  end = Math.min(end, n);
+  if (end <= start) end = start + 1;
+  const fend = Math.min(tokenEnd(raw, focus), end);
+  const whole = focus === start;
+  return { start, end, focus, fend, whole, ind, raw };
+}
+const width = s => { let w = 0; for (const ch of s) w += ch === "\t" ? 4 : 1; return w; };
+const ANSI = { reset: "\x1b[0m", bold: "\x1b[1m", dim: "\x1b[2m", red: "\x1b[1;31m", magenta: "\x1b[1;35m", cyan: "\x1b[36m", blue: "\x1b[34m" };
+// The text of a report; `color` adds ANSI colors, `source: false` leaves out the source lines.
+function formatDiagnostic(r, opts) {
+  opts = opts || {};
+  const c = opts.color ? ANSI : { reset: "", bold: "", dim: "", red: "", magenta: "", cyan: "", blue: "" };
+  const paint = (code, t) => code ? code + t + c.reset : t;
+  const shown = opts.shownPath || (p => p);
+  const out = [];
+  const frames = r.frames || [];
+  if (r.kind === "compile") {
+    const f = frames[0];
+    out.push((f ? paint(c.bold, `${shown(f.file)}:${f.line}:${f.col || 1}:`) + " " : "") + paint(c.red, "error:") + " " + paint(c.bold, r.message));
+  } else {
+    out.push(paint(c.red, "Flywheel runtime error:") + " " + (r.type ? paint(c.magenta, r.type) + (r.bare ? "" : ": " + paint(c.bold, r.message || "exception")) : paint(c.bold, r.message || "exception")));
+  }
+  const gutter = Math.max(1, ...frames.map(f => String(f.line).length));
+  const atLine = f => "  " + paint(c.dim, "at") + " " + paint(c.cyan, `${shown(f.file)}:${f.line}:${f.col || 1}`) + " " + paint(c.dim, "in") + " " + paint(c.bold, f.fn);
+  const same = (a, b) => a.file === b.file && a.fn === b.fn && a.line === b.line && a.col === b.col;
+  let covered = false;
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (r.omitted && i === r.omittedAt && !covered) out.push(paint(c.dim, `  ... ${r.omitted} more frame${r.omitted === 1 ? "" : "s"} ...`));
+    let repeats = 0, hidden = 0;
+    while (i + repeats + 1 < frames.length && same(f, frames[i + repeats + 1])) {
+      if (r.omitted && i + repeats + 1 === r.omittedAt) hidden = r.omitted;
+      repeats++;
+    }
+    if (r.kind !== "compile") out.push(atLine(f));
+    const x = opts.source === false ? null : excerptParts(f);
+    if (x) {
+      const { raw, ind, start, end, focus, fend, whole } = x;
+      const show = t => t.replace(/\t/g, "    ");
+      out.push("    " + paint(c.blue, `${String(f.line).padStart(gutter)} |`) + " " + show(raw.slice(ind, start)) + paint(c.bold, show(raw.slice(start, end))) + show(raw.slice(end)));
+      const marks = (whole ? "^" : "~").repeat(width(raw.slice(start, focus))) + "^".repeat(Math.max(1, width(raw.slice(focus, fend)))) + (whole ? "^" : "~").repeat(width(raw.slice(fend, end)));
+      out.push("    " + paint(c.blue, `${" ".repeat(gutter)} |`) + " " + " ".repeat(width(raw.slice(ind, start))) + paint(c.red, marks));
+    }
+    if (repeats >= 3) {
+      out.push(atLine(frames[i + 1]), atLine(frames[i + 2]));
+      const more = repeats - 2 + hidden;
+      out.push(paint(c.dim, `  ... the same call ${more} more time${more === 1 ? "" : "s"} ...`));
+      covered = covered || !!hidden;
+      i += repeats;
+    }
+  }
+  return out.join("\n");
+}
 
 class Parser {
   constructor(S, toks, nl) { this.S = S; this.toks = toks; this.p = 0; this.skipNL = nl ? 0 : 1; }
@@ -332,6 +478,16 @@ class Parser {
   }
   peek(o) { return this.toks[this.idx(o)]; }
   next() { const i = this.idx(0); this.p = i + 1; return this.toks[i]; }
+  // The source range of a node, for tracebacks: s0 (its first token) to e0 (the end of the last
+  // token taken), with f0 the node's own token (an operator, a member name) when it is not s0.
+  span(e, s, f) {
+    if (!e || typeof e !== "object" || e.s0 !== undefined) return e;
+    const last = this.toks[this.p - 1];
+    if (!last || last.t === "nl" || last.t === "eof" || last.e === undefined || s === undefined) return e;
+    e.s0 = s; e.e0 = last.e; e.$S = this.S;
+    if (f !== undefined && f !== s) e.f0 = f;
+    return e;
+  }
   is(t, v, o) { const k = this.peek(o); return k.t === t && (v === undefined || k.v === v); }
   op(v, o) { return this.is("op", v, o); }
   kw(v, o) { return this.is("kw", v, o); }
@@ -386,6 +542,37 @@ class Parser {
     throw this.err(`expected end of statement, got ${this.desc(this.peek())}`);
   }
   withNL(n, f) { const s = this.skipNL; this.skipNL = n; try { return f(); } finally { this.skipNL = s; } }
+  // Map literal keys and subscript slice parts end at ':' instead of reading `a:b`.
+  withColon(stop, f) { const s = this.colonStop; this.colonStop = stop; try { return f(); } finally { this.colonStop = s; } }
+  // Arguments in parentheses, up to the `)`: expressions, then `name=value` named arguments.
+  callArgs() {
+    const a = [];
+    while (!this.op(")")) {
+      if (this.is("id") && this.op("=", 1)) {
+        const n = this.next(); this.next();
+        a.push({ k: "Named", name: n.v, e: this.expr(), line: this.line(n) });
+      } else {
+        const at = this.peek(), v = this.expr();
+        if (a.length && a[a.length - 1].k === "Named") throw this.err("positional arguments come before named ones (name=value)", at);
+        a.push(v);
+      }
+      if (!this.accept("op", ",")) break;
+    }
+    this.expect("op", ")");
+    return a;
+  }
+  // `x[i]`, or a slice: `x[a:b]`, `x[a:b:step]`, with any part left out (`x[:3]`, `x[::-1]`).
+  subscript() {
+    const part = () => this.op(":") || this.op("]") ? null : this.withColon(true, () => this.expr());
+    const at = this.peek(), first = part();
+    if (!this.op(":")) { if (!first) throw this.err("expected an index", at); return first; }
+    this.usesPrelude = true;
+    this.next();
+    const stop = part();
+    let step = null;
+    if (this.accept("op", ":")) step = part();
+    return { k: "Slice", start: first, stop, step, line: this.line(at) };
+  }
 
   /* ---------------- program / blocks */
   program() {
@@ -477,16 +664,32 @@ class Parser {
 
   /* ---------------- statements */
   statement() {
-    const tk = this.peek(), line = this.line(tk);
+    const tk = this.peek(), line = this.line(tk), start = this.p;
     const st = this.statementInner();
-    if (st) st.line = st.line || line;
+    if (st) {
+      st.line = st.line || line;
+      // a statement's range is its first line (a block's header)
+      if (st.s0 === undefined) {
+        const lineEnd = line < this.S.lineStarts.length ? this.S.lineStarts[line] : Infinity;
+        let end;
+        for (let i = start; i < this.p && i < this.toks.length; i++) {
+          const t = this.toks[i];
+          if (t.t !== "nl" && t.t !== "eof" && t.s >= tk.s && t.e <= lineEnd) end = t.e;
+        }
+        if (end !== undefined) { st.s0 = tk.s; st.e0 = end; st.$S = this.S; }
+      }
+    }
     return st;
   }
   statementInner() {
     const tk = this.peek();
     if (this.modifierAhead()) {
       if (/^(protected|static)$/.test(tk.v)) throw this.err(`'${tk.v}' applies to class members`);
-      this.next(); return this.statementInner();
+      this.next();
+      const st = this.statementInner();
+      // a private declaration is hidden from importing modules
+      if (st && tk.v === "private") st.private = true;
+      return st;
     }
     // `void component Name = ...`: `void` is a soft keyword before `component`
     if (tk.t === "id" && tk.v === "void" && this.is("kw", "component", 1)) { this.next(); return this.compDecl(true); }
@@ -505,6 +708,10 @@ class Parser {
       // class decorators are called with the class where it is declared; results are discarded
       for (let i = decos.length - 1; i >= 0; i--) (this.pending = this.pending || []).push({ k: "Expr", e: { k: "Call", callee: decos[i], args: [{ k: "Ident", name: c.name, line: c.line }], line: c.line }, line: c.line });
       return c;
+    }
+    // `struct Name` on its own line: a value type (`struct` is a soft keyword)
+    if (tk.t === "id" && tk.v === "struct" && this.is("id", undefined, 1) && (this.is("nl", undefined, 2) || this.is("eof", undefined, 2))) {
+      const c = this.classDecl(); c.isStruct = true; return c;
     }
     if (tk.t === "kw") {
       switch (tk.v) {
@@ -675,11 +882,40 @@ class Parser {
       if (!alias && !/^[A-Za-z_]\w*$/.test(base)) throw this.S.err(`'${base}' is not a valid module name; add \`as name\``, itk.s);
       return { k: "Import", path: spec, alias: alias || base, file: true };
     }
-    let path = this.name(), wildcard = false, alias = null;
-    while (this.accept("op", ".")) { if (this.accept("op", "*")) { wildcard = true; break; } path += "." + this.name(); }
-    if (this.accept("kw", "as")) alias = this.name();
+    // A leading `.` starts at the importing file's directory and each further dot goes up one
+    // (`import ..shared.util`); `@` starts at the project root. `import ui.{button, slider as s}`
+    // imports several modules of ui.
+    let prefix = "";
+    while ((this.op(".") || this.op("..") || this.op("@")) && (!prefix || !this.peek().sp)) {
+      const t = this.next();
+      if (t.v === "@" && prefix) throw this.err("'@' (the project root) starts an import name", t);
+      prefix += t.v;
+      if (prefix[0] === "@" && this.op(".") && !this.peek().sp) throw this.err("write `import @lib.util`, with no '.' after '@'");
+    }
+    const out = [];
+    const group = head => {
+      do {
+        while (this.is("nl")) this.next();
+        if (this.op("}")) break;
+        entry(head);
+        while (this.is("nl")) this.next();
+      } while (this.accept("op", ","));
+      this.expect("op", "}");
+    };
+    const entry = head => {
+      let path = head + this.name(), wildcard = false, alias = null;
+      while (this.accept("op", ".")) {
+        if (this.accept("op", "*")) { wildcard = true; break; }
+        if (this.accept("op", "{")) return group(path + ".");
+        path += "." + this.name();
+      }
+      if (this.accept("kw", "as")) alias = this.name();
+      out.push({ k: "Import", path, wildcard, alias, line: this.line(itk) });
+    };
+    this.withNL(1, () => { if (prefix && this.accept("op", "{")) group(prefix); else entry(prefix); });
     this.endStmt();
-    return { k: "Import", path, wildcard, alias };
+    if (out.length > 1) (this.pending = this.pending || []).push(...out.slice(1));
+    return out[0];
   }
   strPlain(tk) {
     if (!(tk.v.length === 1 && typeof tk.v[0] === "string") && tk.v.length !== 0) throw this.err("expected a plain string", tk);
@@ -710,7 +946,21 @@ class Parser {
       else { const o = this.next(); name = "operator " + o.v; }
     }
     const tparams = this.skipTypeParams();
-    const params = this.params();
+    const parens = this.op("(");
+    let params = this.params();
+    // `function f int x, int y returns int`: parameters without parentheses, as in constructors
+    if (!parens && !this.kw("returns") && !this.op("=>") && !this.eol()) {
+      for (;;) {
+        const type = this.type();
+        if (!this.is("id") || this.kw("returns")) throw this.err(`expected a parameter name after the type '${type.name}' (parameters are written \`type name\`)`);
+        const pname = this.name(); let def = null;
+        if (this.accept("op", "=")) def = this.expr();
+        params.push({ name: pname, type, def });
+        if (!this.accept("op", ",")) break;
+      }
+    }
+    // unary minus is `operator -()`, apart from binary `operator -(other)`
+    if (name === "operator -" && !params.length) name = "operator -()";
     let ret = null;
     if (this.accept("kw", "returns")) ret = this.type();
     return { name, params, ret, tparams, line: this.line(kwTk) };
@@ -1084,6 +1334,9 @@ class Parser {
         type = tk.v[0]; if (this.is("id")) name = this.name();
       }
       else if (this.is("id") && this.is("id", undefined, 1)) { type = this.type().name; name = this.name(); }
+      else if (this.is("id") && this.op(".", 1) && this.is("id", undefined, 2) && this.is("id", undefined, 3)) {   // catch cli.usage_error e
+        this.next(); this.next(); type = this.name(); name = this.name();
+      }
       else if (this.is("id")) { const n = this.name(); if (/^[A-Z]/.test(n) && (n === "Error" || ERROR_TYPES.includes(n))) type = n; else name = n; }
       catches.push({ type, name, body: this.block(["catch", "finally", "end"]) });
     }
@@ -1094,7 +1347,34 @@ class Parser {
   }
   exprStatement() {
     const tk = this.peek();
+    // `++x` / `--x` and `x++` / `x--` add or subtract 1: `x += 1`
+    if (this.op("++") || this.op("--")) {
+      const op = this.next(), target = this.outerExpr(true);
+      if (!/^(Ident|Member|Index|InstField)$/.test(target.k)) throw this.err("invalid assignment target", tk);
+      this.endStmt();
+      return { k: "Assign", target, op: op.v === "++" ? "+=" : "-=", value: { k: "Lit", v: 1n } };
+    }
+    const start = this.idx(0);
     const e = this.outerExpr(true);
+    if (this.op("++") || this.op("--")) {
+      const op = this.next();
+      if (!/^(Ident|Member|Index|InstField)$/.test(e.k)) throw this.err("invalid assignment target", tk);
+      this.endStmt();
+      return { k: "Assign", target: e, op: op.v === "++" ? "+=" : "-=", value: { k: "Lit", v: 1n } };
+    }
+    if (this.op(".=")) {
+      // `x .= f(a)` is `x = x.f(a)`: the target's tokens are read again before the member
+      const at = this.idx(0), op = this.next();
+      if (!this.is("id")) throw this.err("'.=' expects a member after it, such as 'name .= upper()'", op);
+      const copy = this.toks.slice(start, at).filter(t => t.t !== "nl").map(t => ({ ...t }));
+      copy.push({ t: "op", v: ".", s: op.s, e: op.s + 1, sp: false });
+      this.toks[this.idx(0)] = { ...this.toks[this.idx(0)], sp: false };
+      this.toks.splice(this.p, 0, ...copy);
+      if (!/^(Ident|Member|Index|InstField)$/.test(e.k)) throw this.err("invalid assignment target", tk);
+      const value = this.outerExpr();
+      this.endStmt();
+      return { k: "Assign", target: e, op: "=", value };
+    }
     if (this.is("op") && ASSIGN_OPS.has(this.peek().v)) {
       const op = this.next().v;
       const value = this.outerExpr();
@@ -1113,7 +1393,7 @@ class Parser {
     if (tk.t === "id" && tk.v === "spawn" && (this.is("id", undefined, 1) || this.kw("function", 1)) && this.sameLine(0, 1)) return this.expr();
     if (tk.t === "id" || (tk.t === "kw" && (tk.v === "this" || tk.v === "super"))) {
       const save = this.p;
-      let head = this.postfix(this.primary(), true);
+      let head = this.postfix(this.span(this.primary(), tk.s), true, tk.s);
       if ((head.k === "Ident" || head.k === "Member" || head.k === "InstField") && this.op("(") && this.peek().sp) {
         const after = this.p;
         try {
@@ -1121,14 +1401,16 @@ class Parser {
           const args = this.withNL(1, () => { const a = []; while (!this.op(")")) { a.push(this.expr()); if (!this.accept("op", ",")) break; } this.expect("op", ")"); return a; });
           const nt = this.peek();
           const continues = this.binOp() || this.op(",") || (nt.t === "op" && /^[.\[(?]$/.test(nt.v)) || nt.t === "str" || nt.t === "id" || nt.t === "num";
-          if (!continues) return { k: "Call", callee: head, args, outer: true, line: this.line(tk) };
+          if (!continues) return this.span({ k: "Call", callee: head, args, outer: true, line: this.line(tk) }, tk.s);
         } catch (e) { if (!(e instanceof CompileError)) throw e; }
         this.p = after;
       }
       if ((head.k === "Ident" || head.k === "Member" || head.k === "InstField") && this.canStartOuterArg()) {
-        const args = [];
+        const args = [], from = this.toks[this.p - 1].e;
         do args.push(this.expr()); while (this.accept("op", ","));
-        return { k: "Call", callee: head, args, outer: true, line: this.line(tk) };
+        // where parentheses would go (editors show them as ghost text): after the callee, after the last argument
+        if (this.bareCalls) this.bareCalls.push({ from, to: this.toks[this.p - 1].e });
+        return this.span({ k: "Call", callee: head, args, outer: true, line: this.line(tk) }, tk.s);
       }
       // not an outer call: re-parse normally (spaced ( or [ were left for us)
       this.p = save;
@@ -1149,8 +1431,9 @@ class Parser {
   // `items which condition` keeps the items for which the condition holds. It binds looser than every
   // other operator and chains left to right: `xs which > 1 which < 9`.
   expr(minPrec) {
-    let e = this.infix(this.unary(), minPrec || 0);
-    while (!minPrec && this.peek().t === "kw" && this.peek().v === "which") e = this.which(e);
+    const s0 = this.peek().s;
+    let e = this.span(this.infix(this.unary(), minPrec || 0), s0);
+    while (!minPrec && this.peek().t === "kw" && this.peek().v === "which") e = this.span(this.which(e), s0);
     // x if condition else y: the lowest precedence, right associative
     if (!minPrec && !this.noTernary && this.kw("if")) {
       const tk = this.next();
@@ -1159,7 +1442,7 @@ class Parser {
       try { cond = this.expr(); } finally { this.noTernary = saved; }
       if (!this.kw("else")) throw this.err("'x if condition' needs 'else': x if condition else y");
       this.next();
-      e = { k: "Ternary", c: cond, a: e, b: this.expr(), line: this.line(tk) };
+      e = this.span({ k: "Ternary", c: cond, a: e, b: this.expr(), line: this.line(tk) }, s0);
     }
     return e;
   }
@@ -1183,16 +1466,18 @@ class Parser {
     }
     if (tk.t === "op" && (tk.v === "-" || tk.v === "+")) {
       this.next();
-      const operand = this.infix(this.unary(), 9);
-      return { k: "Unary", op: tk.v, e: operand, line: this.line(tk) };
+      const operand = this.infix(this.unary(), 10);
+      return this.span({ k: "Unary", op: tk.v, e: operand, line: this.line(tk) }, tk.s);
     }
-    if (tk.t === "kw" && tk.v === "not") { this.next(); return { k: "Not", e: this.expr(2), line: this.line(tk) }; }
-    return this.postfix(this.primary());
+    if (tk.t === "kw" && tk.v === "not") { this.next(); return this.span({ k: "Not", e: this.expr(2), line: this.line(tk) }, tk.s); }
+    return this.postfix(this.span(this.primary(), tk.s), undefined, tk.s);
   }
   binOp() {
     const t = this.peek();
+    if (t.t === "op" && t.v === "??") throw this.err("'??' was renamed to 'otherwise': write 'a otherwise b'");
+    if (t.t === "op" && t.v === ":" && this.colonStop) return null;
     if (t.t === "op" && t.v in BIN) return t.v;
-    if (t.t === "kw" && (t.v === "and" || t.v === "or" || t.v === "in" || t.v === "is" || t.v === "as")) return t.v;
+    if (t.t === "kw" && (t.v === "and" || t.v === "or" || t.v === "in" || t.v === "is" || t.v === "as" || t.v === "otherwise")) return t.v;
     return null;
   }
   infix(left, minPrec) {
@@ -1201,10 +1486,10 @@ class Parser {
       if (!op) return left;
       const prec = BIN[op];
       if (prec <= minPrec) return left;
-      const tk = this.next(), line = this.line(tk);
+      const tk = this.next(), line = this.line(tk), s0 = left && left.s0 !== undefined ? left.s0 : tk.s;
       if (op === "is" || op === "as") {
         const type = this.type();
-        left = { k: op === "is" ? "Is" : "As", e: left, type, line };
+        left = this.span({ k: op === "is" ? "Is" : "As", e: left, type, line }, s0, tk.s);
         continue;
       }
       if (prec === 3 || (prec === 4 && op !== "in")) {
@@ -1212,11 +1497,12 @@ class Parser {
         while (this.binOp() && BIN[this.binOp()] === prec && this.binOp() !== "in" && this.binOp() !== "is") {
           ops.push(this.next().v); items.push(this.expr(prec));
         }
-        left = ops.length === 1 ? { k: "Bin", op, l: items[0], r: items[1], line } : { k: "Chain", ops, items, line };
+        left = this.span(ops.length === 1 ? { k: "Bin", op, l: items[0], r: items[1], line } : { k: "Chain", ops, items, line }, s0, tk.s);
         continue;
       }
-      const right = this.expr(prec);
-      left = op === "and" || op === "or" ? { k: "Logic", op, l: left, r: right, line } : { k: "Bin", op, l: left, r: right, line };
+      if (op === ":" || op === "**") this.usesPrelude = true;
+      const right = this.expr(op === "**" ? prec - 1 : prec);
+      left = this.span(op === "and" || op === "or" ? { k: "Logic", op, l: left, r: right, line } : { k: "Bin", op, l: left, r: right, line }, s0, tk.s);
     }
   }
   primary() {
@@ -1262,23 +1548,25 @@ class Parser {
         break;
       case "op":
         if (tk.v === "(") {
-          return this.withNL(1, () => { const e = this.expr(); this.expect("op", ")"); return { k: "Paren", e }; });
+          return this.withColon(false, () => this.withNL(1, () => { const e = this.expr(); this.expect("op", ")"); return { k: "Paren", e }; }));
         }
         if (tk.v === "[") {
-          return this.withNL(1, () => {
+          return this.withColon(false, () => this.withNL(1, () => {
             const items = [];
             while (!this.op("]")) { items.push(this.expr()); if (!this.accept("op", ",")) break; }
             this.expect("op", "]");
             return { k: "List", items, line };
-          });
+          }));
         }
         if (tk.v === "{") {
-          return this.withNL(1, () => {
+          // `{a: b}` is a map entry, not the slice a:b
+          const key = () => this.withColon(true, () => this.expr());
+          return this.withColon(false, () => this.withNL(1, () => {
             if (this.accept("op", "}")) return { k: "EmptyBraces", line };
-            const first = this.expr();
+            const first = key();
             if (this.accept("op", ":")) {
               const entries = [[first, this.expr()]];
-              while (this.accept("op", ",")) { if (this.op("}")) break; const k = this.expr(); this.expect("op", ":"); entries.push([k, this.expr()]); }
+              while (this.accept("op", ",")) { if (this.op("}")) break; const k = key(); this.expect("op", ":"); entries.push([k, this.expr()]); }
               this.expect("op", "}");
               return { k: "MapLit", entries, line };
             }
@@ -1286,7 +1574,7 @@ class Parser {
             while (this.accept("op", ",")) { if (this.op("}")) break; items.push(this.expr()); }
             this.expect("op", "}");
             return { k: "SetLit", items, line };
-          });
+          }));
         }
     }
     throw this.err(`expected an expression, got ${this.desc(tk)}`, tk);
@@ -1318,34 +1606,31 @@ class Parser {
     });
     return { k: "Lambda", params, ret, body, line };
   }
-  postfix(e, head) {
+  postfix(e, head, s0) {
+    if (s0 === undefined) s0 = e && e.s0;
     for (;;) {
+      if (e && e.s0 === undefined && s0 !== undefined) this.span(e, s0);
       const t = this.peek();
       if (t.t !== "op") return e;
       if (t.v === "." ) {
         const n = this.peek(1);
         if (n.t !== "id" && n.t !== "kw") return e;
         this.next(); this.next();
-        e = { k: "Member", e, name: n.v, line: this.line(n) };
+        e = this.span({ k: "Member", e, name: n.v, line: this.line(n) }, s0, n.s);
         continue;
       }
       if (t.v === "(") {
         if (head && t.sp) return e;
         this.next();
-        const args = this.withNL(1, () => {
-          const a = [];
-          while (!this.op(")")) { a.push(this.expr()); if (!this.accept("op", ",")) break; }
-          this.expect("op", ")");
-          return a;
-        });
-        e = { k: "Call", callee: e, args, line: this.line(t) };
+        const args = this.withColon(false, () => this.withNL(1, () => this.callArgs()));
+        e = this.span({ k: "Call", callee: e, args, line: this.line(t) }, s0);
         continue;
       }
       if (t.v === "[") {
         if (t.sp && (head || e.k === "Lit")) return e;
         this.next();
-        const index = this.withNL(1, () => { const i = this.expr(); this.expect("op", "]"); return i; });
-        e = { k: "Index", e, index, line: this.line(t) };
+        const index = this.withColon(false, () => this.withNL(1, () => { const i = this.subscript(); this.expect("op", "]"); return i; }));
+        e = this.span({ k: "Index", e, index, line: this.line(t) }, s0);
         continue;
       }
       if (t.v === "<" && !t.sp && (e.k === "Ident" || e.k === "Member")) {
@@ -1377,6 +1662,31 @@ class Parser {
   markup(n) {
     if (n.k === "Text") return n;
     if (n.k === "Toks") return { k: "MExpr", e: this.sub(n.toks) };
+    if (n.k === "El" && VECTOR_TAG.test(n.tag)) {
+      // `<vector2 x=1 y={n}>` is the call vector2(x=1, y=n), and `<vector3 1 2.5 {z}>` gives the
+      // components in order: numbers (1, -2, 0.5, 1e3), or {expression}
+      const at = { s: n.off }, dims = Number(n.tag[6]), line = this.S.pos(n.off).line;
+      let position = 0;
+      const args = n.attrs.map(a => {
+        if (a.name === "") {
+          if (position >= dims) throw this.err(`<${n.tag}> takes at most ${dims} components`, at);
+          a = { name: "xyzw"[position++], v: a.v };
+        }
+        if (a.name.length !== 1 || "xyzw".indexOf(a.name) < 0 || "xyzw".indexOf(a.name) >= dims)
+          throw this.err(`${n.tag} has the components ${"xyzw".slice(0, dims)}, not '${a.name}'`, at);
+        let e;
+        if (a.v && a.v.k === "Toks") e = this.sub(a.v.toks);
+        else {
+          const text = a.v && a.v.parts.length === 1 && typeof a.v.parts[0] === "string" ? a.v.parts[0] : null;
+          if (text === null || !/^[+-]?([0-9]+(\.[0-9]+)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/.test(text))
+            throw this.err(`<${n.tag}> component '${a.name}' must be a number or {expression}, such as ${a.name}=3 or ${a.name}=1.5`, at);
+          e = { k: "Lit", v: /[.eE]/.test(text) ? Number(text) : BigInt(text) };
+        }
+        return { k: "Named", name: a.name, e, line };
+      });
+      if (n.children.length) throw this.err(`<${n.tag}> is a value and holds no children`, at);
+      return { k: "Call", callee: { k: "Ident", name: n.tag, line }, args, line };
+    }
     const attrs = n.attrs.map(a => ({
       name: a.name,
       v: a.v === null ? null : a.v.k === "Toks" ? this.sub(a.v.toks) : this.strNode(a.v.parts),
@@ -1390,6 +1700,19 @@ function parse(text, name) {
   const { toks } = tokenize(S, 0, false);
   const P = new Parser(S, toks, true);
   return P.program();
+}
+// The calls written without parentheses (`print 123`): [{ from, to }] offsets into `text` where
+// `(` and `)` would go. A syntax error ends the list at the statement before it; text that does
+// not tokenize (an unfinished string or tag) gives null.
+function bareCalls(text) {
+  let toks;
+  try { toks = tokenize(new Source(text, "main.fw"), 0, false).toks; } catch (e) { return null; }
+  const P = new Parser(new Source(text, "main.fw"), toks, true);
+  P.bareCalls = [];
+  try { P.program(); } catch (e) { if (!(e instanceof CompileError)) throw e; }
+  const seen = new Map();
+  for (const c of P.bareCalls) if (c.to > c.from) seen.set(c.from, c);
+  return [...seen.values()].sort((a, b) => a.from - b.from);
 }
 
 /* =========================================================================================
@@ -1409,6 +1732,8 @@ class FwFunc {
   }
 }
 class Bound { constructor(fn, self) { this.fn = fn; this.self = self; } }
+// An argument left out by name (`f(a, c=1)` skips b): the callee uses the parameter's default
+const ABSENT = Symbol("absent");
 class Native { constructor(name, fn) { this.name = name; this.fn = fn; } }
 class FwClass {
   constructor(name) {
@@ -1422,6 +1747,16 @@ const TASK = new FwClass("thread.task");
 class FwEnum { constructor(name) { this.name = name; this.members = []; this.byName = new Map(); } }
 class EnumMember { constructor(en, name, index, fields) { this.en = en; this.name = name; this.index = index; this.fields = fields; this.value = null; } }
 class Module { constructor(name, members) { this.name = name; this.members = members; } }
+// The public names of a module written in Flywheel, read from its scope as they are now: a
+// global the module changes later reads changed through the module too.
+class LiveMembers {
+  constructor(vars, hidden) { this.vars = vars; this.hidden = hidden; }
+  has(k) { return !this.hidden.has(k) && this.vars.has(k); }
+  get(k) { return this.has(k) ? this.vars.get(k) : undefined; }
+  set(k, v) { this.vars.set(k, v); return this; }
+  *[Symbol.iterator]() { for (const [k, v] of this.vars) if (!this.hidden.has(k)) yield [k, v]; }
+  keys() { return [...this].map(([k]) => k)[Symbol.iterator](); }
+}
 class Component { constructor(name, node, scope, isVoid) { this.name = name; this.node = node; this.scope = scope; this.isVoid = isVoid; } }
 class JsonVal { constructor(v) { this.v = v; } }
 class Window { constructor(title) { this.title = title; this.tree = null; } }
@@ -1728,6 +2063,33 @@ unitconv 1speed.fps = 0.3048metric.speed.mps
 /* =========================================================================================
  * scopes
  * ========================================================================================= */
+/* Files, for imports of local modules: Node's fs when it is there, or opts.readFile and
+ * opts.isDirectory / opts.listDirectory (a browser can serve its own files this way). */
+const nodeFs = (() => { try { return typeof require === "function" ? require("fs") : null; } catch (e) { return null; } })();
+const pathJoin = (...parts) => {
+  const out = [];
+  let absolute = false;
+  parts.filter(p => p !== "").forEach((p, i) => {
+    if (i === 0 && /^([A-Za-z]:)?[\\/]/.test(p)) absolute = true;
+    for (const seg of p.split(/[\\/]+/)) {
+      if (seg === "" || seg === ".") continue;
+      if (seg === ".." && out.length && out[out.length - 1] !== "..") out.pop();
+      else out.push(seg);
+    }
+  });
+  const j = out.join("/");
+  return absolute && !/^[A-Za-z]:/.test(j) ? "/" + j : j || ".";
+};
+const editDistance = (a, b) => {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+};
+const pathDir = p => { const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i < 0 ? "." : i === 0 ? "/" : p.slice(0, i); };
 class Scope {
   constructor(parent, frame) { this.vars = new Map(); this.parent = parent; this.frame = frame || (parent && parent.frame) || null; }
   lookup(name) { for (let s = this; s; s = s.parent) if (s.vars.has(name)) return s; return null; }
@@ -1739,6 +2101,43 @@ class Scope {
  * interpreter
  * ========================================================================================= */
 class Interp {
+  // Built-in names (Flywheel docs/language.md#built-in-names): facts about the program and the
+  // implementation running it, found after every declaration so a program's own name wins.
+  // undefined when `e` is not one.
+  builtinName(e) {
+    const name = e.name;
+    if (!/^__\w+__$/.test(name)) return undefined;
+    const node = typeof process !== "undefined" && process.versions && process.versions.node && typeof require === "function";
+    const file = () => {
+      const f = this.opts.file || this.mainName || "main.fw";
+      if (!node || f.startsWith("<") || f.includes("://")) return f;
+      const path = require("path");
+      let full = path.resolve(f);
+      try { full = require("fs").realpathSync(full); } catch (err) { /* a file that is gone keeps its path */ }
+      return full;
+    };
+    switch (name) {
+      case "__file__": return file();
+      case "__dir__": {
+        const f = file();
+        if (!node) return "";
+        if (f.startsWith("<") || f.includes("://")) return process.cwd();
+        return require("path").dirname(f);
+      }
+      case "__line__": return BigInt(e.line || this.line || 0);
+      case "__args__": return this.argv.slice();
+      case "__version__": return VERSION_NUMBER;
+      case "__flywheel__": return LANGUAGE_VERSION;
+      case "__impl__": return "js";
+      case "__os__":
+        if (!node) return "browser";
+        return { win32: "windows", darwin: "macos", linux: "linux" }[process.platform] || process.platform;
+      case "__arch__":
+        if (!node) return "unknown";
+        return { x64: "x86_64", arm64: "arm64", ia32: "x86", arm: "arm", riscv64: "riscv64" }[process.arch] || process.arch;
+    }
+    return undefined;
+  }
   constructor(opts) {
     this.opts = opts;
     this.argv = (opts.args || []).slice();
@@ -1751,9 +2150,17 @@ class Interp {
     this.routes = [];
     this.windows = [];
     this.line = 0;
+    this.at = null;        // the expression or statement being evaluated (with a source range)
+    this.stack = [];       // calls in progress: { name, call } with the node that made each call
+    this.color = !!opts.color;
     this.steps = 0;
     this.maxSteps = opts.maxSteps || 0;
     this.rng = mulberry32((Math.random() * 2 ** 32) >>> 0);
+    this.readFile = opts.readFile || (nodeFs ? p => { try { return nodeFs.readFileSync(p, "utf8"); } catch (e) { return null; } } : null);
+    this.isDirectory = opts.isDirectory || (nodeFs ? p => { try { return nodeFs.statSync(p).isDirectory(); } catch (e) { return false; } } : () => false);
+    this.listDirectory = opts.listDirectory || (nodeFs ? p => { try { return nodeFs.readdirSync(p); } catch (e) { return []; } } : () => []);
+    this.fileModules = new Map();   // path -> Module, or null while it loads (a cycle)
+    this.currentFile = null;        // the module file being loaded
     this.installBuiltins();
   }
 
@@ -1762,12 +2169,14 @@ class Interp {
     let prog;
     try { prog = parse(src, name); }
     catch (e) {
-      if (e instanceof CompileError) { this.errOut(`${name || "main.fw"}:${e.line}:${e.col}: error: ${e.message}`); return { status: 1, compileError: e }; }
+      if (e instanceof CompileError) { this.report(compileReport(e, name || "main.fw", src)); return { status: 1, compileError: e }; }
       throw e;
     }
     return this.exec(prog, repl);
   }
   exec(prog, repl) {
+    activeInterp = this;
+    this.stack = [];
     try {
       this.indexFunctions(prog);
       this.regs = null;
@@ -1792,7 +2201,8 @@ class Interp {
         if (typeof v === "bigint") return { status: Number(v), value: null };
         return { status: 0, value: v };
       }
-      if (e instanceof FwThrow) { this.errOut(`Flywheel runtime error: ${this.describeError(e.value)}${this.line ? ` (line ${this.line})` : ""}`); return { status: 1, error: e.value }; }
+      if (e instanceof FwThrow) { this.report(this.runtimeReport(e)); return { status: 1, error: e.value }; }
+      if (e instanceof CompileError) { this.report(compileReport(e, this.mainName || "main.fw", this.mainSource)); return { status: 1, compileError: e }; }
       if (e instanceof ExitSig) return { status: e.code, value: null };
       if (e instanceof RangeError && /call stack/i.test(e.message)) { this.errOut("Flywheel runtime error: stack overflow"); return { status: 1 }; }
       if (e instanceof StepLimit) { this.errOut("Flywheel runtime error: time limit exceeded (flywheel.js stops programs that run too long)"); return { status: 1 }; }
@@ -1801,6 +2211,37 @@ class Interp {
       return { status: 1 };
     }
   }
+  // Diagnostics go to opts.diagnostic as plain objects (see formatDiagnostic) when it is given,
+  // else to opts.error as text.
+  report(r) {
+    if (this.opts && this.opts.diagnostic) this.opts.diagnostic(r);
+    else this.errOut(formatDiagnostic(r, { color: this.color }));
+  }
+  // The traceback of a value being thrown, innermost first. Rethrowing the value keeps the
+  // traceback of the place it was first thrown.
+  traceFor(value) {
+    if (value !== null && typeof value === "object" && value === this.tracedValue) return this.tracedTrace;
+    const frames = [];
+    let at = this.at, omitted = 0, omittedAt = 0;
+    const n = this.stack.length + 1;
+    for (let i = this.stack.length; i >= 0; i--) {
+      const depth = this.stack.length - i, name = i > 0 ? this.stack[i - 1].name : "<module>";
+      if (n > TRACE_FRAMES && depth >= TRACE_FRAMES - 16 && i >= 16) { if (!omitted) omittedAt = frames.length; omitted++; }
+      else frames.push({ name, at });
+      if (i > 0) at = this.stack[i - 1].call;
+    }
+    const trace = { frames, omitted, omittedAt };
+    this.tracedValue = value; this.tracedTrace = trace;
+    return trace;
+  }
+  runtimeReport(e) {
+    const v = e.value;
+    let type = "", message = this.describeError(v);
+    if (v instanceof FwError && v.type !== "Error") { type = v.type; message = v.message; }
+    else if (v instanceof Instance) { type = v.cls.name; message = this.show(v, false); }
+    const t = e.trace || { frames: [], omitted: 0, omittedAt: 0 };
+    return { kind: "runtime", type, message, frames: t.frames.map(f => frameOf(f.at, f.name)), omitted: t.omitted, omittedAt: t.omittedAt };
+  }
   describeError(v) {
     if (v instanceof FwError) return v.type === "Error" ? v.message : `${v.type}: ${v.message}`;
     if (v instanceof Instance) return `${v.cls.name}: ${this.show(v, false)}`;
@@ -1808,14 +2249,20 @@ class Interp {
   }
   // Call a Flywheel function from the host (event handlers); returns an error string or null.
   callFromHost(fn, args) {
+    const savedActive = activeInterp, savedStack = this.stack;
+    activeInterp = this; this.stack = [];
     try { this.call(fn, args); return null; }
     catch (e) {
-      if (e instanceof FwThrow) return `Flywheel runtime error: ${this.describeError(e.value)}`;
+      if (e instanceof FwThrow) {
+        const r = this.runtimeReport(e);
+        if (this.opts && this.opts.diagnostic) { this.opts.diagnostic(r); return null; }
+        return formatDiagnostic(r);
+      }
       if (e instanceof StepLimit) return "Flywheel runtime error: time limit exceeded";
       if (e instanceof ExitSig) return null;
       if (e instanceof RangeError) return "Flywheel runtime error: stack overflow";
       return `flywheel.js internal error: ${e && e.message || e}`;
-    }
+    } finally { activeInterp = savedActive; this.stack = savedStack; }
   }
 
   /* ---------------- declarations */
@@ -1824,7 +2271,7 @@ class Interp {
       switch (st.k) {
         case "Func": scope.def(st.name, new FwFunc(st.name, st.params, st.body, scope)); break;
         case "Interface": { const c = new FwClass(st.name); c.isInterface = true; c.sigs = st.sigs; scope.def(st.name, c); break; }
-        case "Class": { const c = new FwClass(st.name); c.decl = st; scope.def(st.name, c); break; }
+        case "Class": { const c = new FwClass(st.name); c.decl = st; c.isStruct = !!st.isStruct; scope.def(st.name, c); break; }
         case "Enum": scope.def(st.name, this.makeEnum(st, scope)); break;
         case "Component": this.components.set(st.name, new Component(st.name, st.node, scope, st.isVoid)); break;
         case "Import": this.doImport(st, scope); break;
@@ -1840,8 +2287,15 @@ class Interp {
     for (const st of stmts) if (st.k === "Class") { const c = scope.get(st.name); mro(c); this.allFields(c); }
   }
   typeRef(name, scope) {
-    const v = name.split(".").reduce((acc, part, i) => i === 0 ? scope.get(part) : acc && this.member(acc, part), null);
+    const v = name.split(".").reduce((acc, part, i) => i === 0 ? (scope.lookup(part) ? scope.get(part) : this.preludeName(part)) : acc && this.member(acc, part), null);
     return v;
+  }
+  // The built-in vector2/3/4 and slice types (stdlib/fw/_prelude.fw), loaded when first used.
+  // A program's own names hide them.
+  preludeName(name) {
+    if (!/^(vector[234]|slice|__\w+)$/.test(name)) return undefined;
+    if (!this.modules._prelude) this.loadLibrary("_prelude");
+    return this.modules._prelude.members.get(name);
   }
   buildClass(c, st, scope) {
     for (const name of st.bases || []) {
@@ -1918,20 +2372,142 @@ class Interp {
   }
   doImport(st, scope) {
     if (st.native) throw new FwThrow(new FwError("NativeError", `native imports (import ${st.native === "cxx" ? "c++" : st.native}) are not available in flywheel.js; install Flywheel to compile ${st.native === "cxx" ? "C++" : st.native === "c" ? "C" : st.native === "rust" ? "Rust" : "Zig"} code`));
-    if (st.file) throw new FwThrow(new FwError("RuntimeError", `importing files and URLs ('${st.path}') is not available in flywheel.js; install Flywheel to use them`));
+    const relative = /^[.@]/.test(st.path) && !st.file;
+    const file = this.findModuleFile(st);
+    if (file) {
+      const mod = this.loadFileModule(file);
+      if (st.wildcard) { for (const [k, v] of mod.members) scope.def(k, v); return; }
+      const name = st.alias || (st.file ? st.path.split(/[\\/]/).pop().replace(/\.(fw|fly)$/, "") : st.path.split(/[.@]/).pop());
+      scope.def(name, mod);
+      return;
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(st.path)) throw new FwThrow(new FwError("RuntimeError", `importing URLs ('${st.path}') is not available in flywheel.js; install Flywheel to use them`));
+    if (st.file || relative) {
+      if (!this.readFile || !this.mainFile()) throw new FwThrow(new FwError("RuntimeError", `importing files ('${st.path}') needs files: run flywheel.js in Node, or pass the readFile option`));
+      throw new FwThrow(new FwError("RuntimeError", this.missingModule(st)));
+    }
     const root = st.path.split(".")[0];
     if (UNIT_LIBRARIES[root] && !st.wildcard) this.loadUnitLibrary(root, st.alias || root, true);
     if (root === "metric" || root === "imperial") { scope.def(st.alias || root, new Module(root, new Map())); return; }
     if (FW_LIBRARIES[root] && !this.modules[root]) this.loadLibrary(root);
+    // random.generator is Flywheel code (stdlib/fw/random.fw), beside the native functions
+    if (root === "random" && this.modules.random && !this.modules.random.members.has("generator")) {
+      const saved = this.modules.random;
+      delete this.modules.random;
+      this.loadLibrary("random");
+      for (const k of ["generator", "Generator"]) saved.members.set(k, this.modules.random.members.get(k));
+      this.modules.random = saved;
+    }
     const mod = this.modules[root];
     if (!mod) {
-      const native = ["io", "net", "thread", "sqlite", "compress", "crypto", "gc", "toml", "yaml", "csv", "url", "log", "args", "bigint", "decimal"];
+      const native = ["net", "thread", "sqlite", "compress", "crypto", "gc", "toml", "yaml", "csv", "url", "log", "args", "bigint", "decimal"];
       if (native.includes(root)) throw new FwThrow(new FwError("RuntimeError", `module '${root}' is not available in flywheel.js; install Flywheel to use it`));
-      throw new FwThrow(new FwError("RuntimeError", `module '${st.path}' not found (searched library and built-in modules; flywheel.js cannot load installed packages from .flywheel-modules: install Flywheel and Pulley to use them)`));
+      const hint = this.readFile && this.mainFile() ? (/; did you mean .*$/.exec(this.missingModule(st)) || [""])[0] : "";
+      throw new FwThrow(new FwError("RuntimeError", `module '${st.path}' not found (searched ${this.readFile && this.mainFile() ? "local .fw and .fly files, " : ""}library and built-in modules; flywheel.js cannot load installed packages from .flywheel-modules: install Flywheel and Pulley to use them)${hint}`));
     }
     if (st.wildcard && (root === "html" || root === "svg")) { scope.def(root, mod); return; }    // tag sets
     if (st.wildcard) { for (const [k, v] of mod.members) scope.def(k, v); return; }
     scope.def(st.alias || root, mod);
+  }
+
+  // The main file, absolute when it was named (opts.file).
+  mainFile() { return this.opts.file && /[\\/]/.test(this.opts.file) ? this.opts.file : null; }
+  // `import @name`: the nearest directory at or above the main file with a pulley.toml, or the
+  // main file's directory.
+  projectRoot() {
+    const start = pathDir(this.mainFile());
+    for (let d = start; ; d = pathDir(d)) {
+      if (this.readFile(pathJoin(d, "pulley.toml")) !== null) return d;
+      if (pathDir(d) === d) return start;
+    }
+  }
+  // A module in `dir`: rel.fw or rel.fly, or a directory module rel/ holding rel.fw, main.fw, or
+  // lib.fw (or the `main` of its pulley.toml).
+  moduleIn(dir, rel, directories) {
+    for (const ext of [".fw", ".fly"]) { const p = pathJoin(dir, rel + ext); if (this.readFile(p) !== null) return p; }
+    const folder = pathJoin(dir, rel);
+    if (!directories || !this.isDirectory(folder)) return null;
+    const toml = this.readFile(pathJoin(folder, "pulley.toml"));
+    const main = toml && /^\s*main\s*=\s*["']([^"']+)["']/m.exec(toml);
+    for (const name of [main && main[1], folder.split("/").pop() + ".fw", "main.fw", "lib.fw"])
+      if (name && this.readFile(pathJoin(folder, name)) !== null) return pathJoin(folder, name);
+    return null;
+  }
+  // [directory, rest] of a relative name: `.x` (the importing file's directory), `..x.y` (one up
+  // per extra dot), `@x.y` (the project root).
+  relativeBase(name) {
+    if (name[0] === "@") return [this.projectRoot(), name.slice(1)];
+    let dots = 0; while (name[dots] === ".") dots++;
+    let base = pathDir(this.currentFile || this.mainFile());
+    for (let i = 1; i < dots; i++) base = pathDir(base);
+    return [base, name.slice(dots)];
+  }
+  // The file an import names, or null for library and built-in modules.
+  findModuleFile(st) {
+    const from = this.currentFile || this.mainFile();
+    if (!this.readFile || !from || /^[a-z][a-z0-9+.-]*:\/\//i.test(st.path)) return null;
+    if (st.file) {
+      let spec = st.path;
+      const dirs = spec.startsWith("@/") ? [this.projectRoot()] : /^([A-Za-z]:)?[\\/]/.test(spec) ? [""] : [pathDir(from), pathDir(this.mainFile())];
+      if (spec.startsWith("@/")) spec = spec.slice(2);
+      for (const d of dirs) for (const ext of /\.(fw|fly)$/.test(spec) ? [""] : [".fw", ".fly"]) {
+        const p = d ? pathJoin(d, spec + ext) : spec + ext;
+        if (this.readFile(p) !== null) return p;
+      }
+      return null;
+    }
+    if (/^[.@]/.test(st.path)) {
+      const [base, rest] = this.relativeBase(st.path);
+      return this.moduleIn(base, rest.replace(/\./g, "/"), true);
+    }
+    // local modules first, as in the compiler; a directory never takes a library module's name
+    const root = st.path.split(".")[0], rel = st.path.replace(/\./g, "/");
+    const library = !!(FW_LIBRARIES[root] || UNIT_LIBRARIES[root] || this.modules[root] || root === "metric" || root === "imperial");
+    for (const d of new Set([pathDir(from), pathDir(this.mainFile())])) {
+      const found = this.moduleIn(d, rel, !library);
+      if (found && found !== from) return found;
+    }
+    return null;
+  }
+  // "module '.x' not found (...)", with a close spelling when there is one.
+  missingModule(st) {
+    let base, rest = st.path;
+    if (/^[.@]/.test(st.path) && !st.file) [base, rest] = this.relativeBase(st.path);
+    else base = pathDir(this.currentFile || this.mainFile());
+    const parts = rest.split(st.file ? /[\\/]/ : "."), last = parts.pop(), folder = pathJoin(base, parts.join("/"));
+    let best = null, bestDistance = Math.floor(last.length / 3) + 3;
+    for (const entry of this.listDirectory(folder)) {
+      if (entry[0] === ".") continue;
+      const stem = entry.replace(/\.(fw|fly)$/, "");
+      if (stem === last || (stem === entry && !this.isDirectory(pathJoin(folder, entry)))) continue;
+      const d = editDistance(stem, last);
+      if (d < bestDistance) { bestDistance = d; best = stem; }
+    }
+    const where = st.file ? "" : ` (looked for ${pathJoin(base, rest.replace(/\./g, "/"))}.fw, .fly, and a ${last}/ directory module)`;
+    return `module '${st.path}' not found${where}` + (best ? `; did you mean '${st.path.slice(0, st.path.length - last.length)}${best}'?` : "");
+  }
+  // A module file: run once in its own scope; its public declarations are the module's members.
+  loadFileModule(file) {
+    if (this.fileModules.has(file)) {
+      const m = this.fileModules.get(file);
+      if (!m) fail("RuntimeError", `import cycle: ${file} imports itself through ${this.currentFile}`);
+      return m;
+    }
+    this.fileModules.set(file, null);
+    const prog = parse(this.readFile(file), file);
+    const scope = new Scope(this.global, null);
+    const before = new Set(this.components.keys()), saved = this.currentFile, savedLine = this.line;
+    const name = file.split("/").pop().replace(/\.(fw|fly)$/, "");
+    this.currentFile = file;
+    try {
+      this.hoist(prog, scope);
+      for (const [k, c] of [...this.components]) if (!before.has(k)) this.components.set(name + "." + k, c);
+      for (const st of prog) if (st.k !== "Component") this.execStmt(st, scope);
+    } finally { this.currentFile = saved; this.line = savedLine; }
+    const hidden = new Set(prog.filter(st => st.private).map(st => st.name));
+    const mod = new Module(name, new LiveMembers(scope.vars, hidden));
+    this.fileModules.set(file, mod);
+    return mod;
   }
 
   /* ---------------- statements */
@@ -1959,6 +2535,7 @@ class Interp {
   }
   execStmt(st, scope) {
     this.line = st.line || this.line;
+    if (st.s0 !== undefined) this.at = st;
     this.tick();
     switch (st.k) {
       case "Class": {
@@ -2383,6 +2960,7 @@ class Interp {
       }
       case "InstField": {
         const self = this.self(scope);
+        if (self.cls.isStruct) fail("TypeError", `struct methods work on a copy of ${self.cls.name}; return a new value instead of assigning this.${t.name}`);
         if (!self.f.has(t.name) && !this.allFields(self.cls).some(f => f.name === t.name)) fail("RuntimeError", `${self.cls.name} has no field '${t.name}'`);
         this.checkAccess(self.cls, t.name, "field");
         self.f.set(t.name, st.op === "=" ? compute() : compute(self.f.get(t.name)));
@@ -2392,6 +2970,17 @@ class Interp {
       case "Member": {
         const root = this.assignRoot(t, scope);
         const obj = this.eval(t.e, scope);
+        if (obj instanceof Instance && obj.cls.isStruct) {
+          // a struct value never changes: a field write stores a changed copy where it came from
+          if (!/^(Ident|Member|Index|InstField)$/.test(t.e.k)) fail("TypeError", "a field of a temporary struct cannot be assigned");
+          if (!this.allFields(obj.cls).some(f => f.name === t.name)) fail("RuntimeError", `${obj.cls.name} has no field '${t.name}'`);
+          const field = this.allFields(obj.cls).find(f => f.name === t.name);
+          const copy = new Instance(obj.cls);
+          copy.f = new Map(obj.f);
+          copy.f.set(t.name, this.coerce(st.op === "=" ? compute() : compute(obj.f.get(t.name)), field.type));
+          this.assign({ target: t.e, op: "=", value: { k: "$Val", v: copy } }, scope);
+          return;
+        }
         const old = st.op === "=" ? undefined : this.member(obj, t.name);
         this.setMember(obj, t.name, st.op === "=" ? compute() : compute(old));
         this.notifyField(t.name);
@@ -2495,7 +3084,17 @@ class Interp {
     if (t.name === "set" && v instanceof FwMap && v.size === 0) return new FwSet();
     return v;
   }
+  // A node with a source range is the current location while it evaluates; when it throws, the
+  // location stays where the error happened, for the traceback.
   eval(e, scope) {
+    if (e.s0 === undefined) return this.evalNode(e, scope);
+    const saved = this.at;
+    this.at = e;
+    const v = this.evalNode(e, scope);
+    this.at = saved;
+    return v;
+  }
+  evalNode(e, scope) {
     switch (e.k) {
       case "Lit": return e.v;
       case "Qty": this.line = e.line || this.line; return this.quantityLiteral(e.v, e.unit, null, e.text);
@@ -2511,6 +3110,10 @@ class Interp {
         const s = scope.lookup(e.name);
         if (s) { const v = s.vars.get(e.name); return v instanceof NegAlias ? !s.vars.get(v.target) : v; }
         if (this.builtins.has(e.name)) return this.builtins.get(e.name);
+        const special = this.builtinName(e);
+        if (special !== undefined) return special;
+        const built = this.preludeName(e.name);
+        if (built !== undefined) return built;
         this.line = e.line || this.line;
         fail("RuntimeError", `unknown name '${e.name}'`);
       }
@@ -2595,7 +3198,7 @@ class Interp {
         if (typeof v === "bigint") return ck(-v);
         if (typeof v === "number") return -v;
         if (v instanceof Quantity) return new Quantity(v.ns, typeof v.amount === "bigint" ? ck(-v.amount) : -v.amount, v.unit);
-        if (v instanceof Instance) { const m = findMethod(v.cls, "operator -"); if (m && m.params.length === 0) return this.call(new Bound(m, v), []); }
+        if (v instanceof Instance) { const m = findMethod(v.cls, "operator -()"); if (m) return this.call(new Bound(m, v), []); }
         fail("RuntimeError", `cannot negate ${this.typeName(v)}`);
       }
       case "Not": {
@@ -2612,7 +3215,7 @@ class Interp {
         return r;
       }
       case "Bin": {
-        if (e.op === "??") { const l = this.eval(e.l, scope); return l !== null ? l : this.eval(e.r, scope); }
+        if (e.op === "otherwise") { const l = this.eval(e.l, scope); return l !== null ? l : this.eval(e.r, scope); }
         if (e.op === "in") {           // `length in cm`: a quantity converted to another unit
           const l = this.eval(e.l, scope);
           this.line = e.line || this.line;
@@ -2653,6 +3256,15 @@ class Interp {
         this.line = e.line || this.line;
         return this.member(obj, e.name);
       }
+      case "$Val": return e.v;
+      case "Named": this.line = e.line || this.line; fail("TypeError", `named arguments (${e.name}=...) work in calls of functions, methods, and constructors`);
+      case "Slice": {
+        // xs[a:b:step] with parts left out: __slice_of(a, b, step, open_start, open_stop)
+        const part = (x, d) => x ? this.eval(x, scope) : d;
+        const args = [part(e.start, 0n), part(e.stop, 0n), part(e.step, 1n), !e.start, !e.stop];
+        this.line = e.line || this.line;
+        return this.call(this.preludeName("__slice_of"), args);
+      }
       case "Index": {
         const obj = this.eval(e.e, scope);
         if (e.index.k === "Bin" && (e.index.op === ".." || e.index.op === "..<")) {
@@ -2664,6 +3276,14 @@ class Interp {
       }
       case "Call": {
         this.line = e.line || this.line;
+        if (e.args.some(a => a.k === "Named")) {
+          // `f(1, step=2)`: the callee's parameter names place the named arguments
+          const f = e.callee.k === "Member" ? this.member(this.eval(e.callee.e, scope), e.callee.name) : this.eval(e.callee, scope);
+          const positional = [], named = [];
+          for (const a of e.args) if (a.k === "Named") named.push([a.name, this.eval(a.e, scope)]); else positional.push(this.eval(a, scope));
+          this.line = e.line || this.line;
+          return this.call(f, this.bindNamed(f, positional, named));
+        }
         if (e.callee.k === "Member") {
           const obj = this.eval(e.callee.e, scope);
           const args = e.args.map(a => this.eval(a, scope));
@@ -2710,7 +3330,16 @@ class Interp {
   /* ---------------- operators */
   binary(op, a, b) {
     if ((a instanceof Quantity || b instanceof Quantity) && /^([+\-*/%]|\/\/|[=!<>]=|[<>])$/.test(op)) return this.unitBinary(op, a, b);
+    // `2 * v`: a number on the left of a struct uses the struct's operator, as v * 2
+    if ((op === "*" || op === "+") && isNum(a) && b instanceof Instance && b.cls.isStruct) {
+      const m = findMethod(b.cls, "operator " + op);
+      if (m) return this.call(new Bound(m, b), [a]);
+    }
     if (a instanceof Instance && !(op === "==" || op === "!=") ) {
+      if (op === ":" && VECTOR_TAG.test(a.cls.name) && a.cls === this.preludeName(a.cls.name))
+        fail("CastError", "the cells between two vectors are a range, a..b, not a:b");
+      if (op === "..<")
+        fail("CastError", `${a.cls.isStruct ? "struct" : "class"} ${a.cls.name} has no '..<' range; '..<' takes integers, and '..' calls operator ..`);
       const name = "operator " + (op === ">" || op === "<=" || op === ">=" ? op : op);
       let m = findMethod(a.cls, name);
       if (m) return this.call(new Bound(m, a), [b]);
@@ -2722,9 +3351,24 @@ class Interp {
           if (op === ">=") return !this.call(new Bound(lt, a), [b]);
         }
       }
+      if (op === "..") fail("CastError", `${a.cls.isStruct ? "struct" : "class"} ${a.cls.name} does not define operator ..; declare \`function operator ..(...)\``);
       if (op !== "in") fail("RuntimeError", `${a.cls.name} has no operator ${op}`);
     }
     switch (op) {
+      case "**":
+        if (typeof a === "bigint" && typeof b === "bigint") {
+          if (b < 0n) fail("ValueError", `an integer power needs an exponent of 0 or more; write double(${a}) ** ${b}`);
+          let result = 1n, base = a, left = b;
+          while (left > 0n) { if (left & 1n) result = ck(result * base); left >>= 1n; if (left > 0n) base = ck(base * base); }
+          return result;
+        }
+        if (!isNum(a) || !isNum(b)) fail("CastError", `operator '**' requires numbers, got ${this.typeName(a)} and ${this.typeName(b)}`);
+        return Math.pow(Number(a), Number(b));
+      case ":":
+        // `a:b` with integers is a slice: a, a+1, ... up to (not including) b
+        if (typeof a !== "bigint" || typeof b !== "bigint")
+          fail("CastError", `':' makes a slice of two integers, such as 1:5, or calls an operator : that a class or struct declares; got ${this.typeName(a)} and ${this.typeName(b)}`);
+        return this.call(this.preludeName("slice"), [a, b]);
       case "==": return this.eq(a, b);
       case "!=": return !this.eq(a, b);
       case "<": return this.cmp(a, b) < 0;
@@ -2802,6 +3446,8 @@ class Interp {
     if (a instanceof Instance) {
       const m = findMethod(a.cls, "operator ==") || findMethod(a.cls, "equals");
       if (m && b instanceof Instance) return !!this.call(new Bound(m, a), [b]);
+      // structs compare field by field
+      if (a.cls.isStruct && b instanceof Instance && b.cls === a.cls) return [...a.f].every(([k, v]) => this.deepEq(v, b.f.get(k)));
       return false;
     }
     if (a instanceof Tuple && b instanceof Tuple) return a.items.length === b.items.length && a.items.every((x, i) => this.eq(x, b.items[i]));
@@ -2828,6 +3474,11 @@ class Interp {
     fail("CastError", `cannot compare ${this.typeName(a)} and ${this.typeName(b)}`);
   }
   contains(coll, x) {
+    if (coll instanceof Instance) {
+      // `x in object` asks a class or struct with contains(x): `i in 0:10`
+      const m = findMethod(coll.cls, "contains");
+      if (m) { const r = this.call(new Bound(m, coll), [x]); if (typeof r !== "boolean") fail("TypeError", "contains must return bool for `in`"); return r; }
+    }
     if (typeof coll === "string") {
       if (x instanceof FwChar) return coll.includes(String(x));
       if (typeof x === "string") return coll.includes(x);
@@ -2867,6 +3518,8 @@ class Interp {
 
   /* ---------------- indexing and members */
   index(obj, idx) {
+    if (idx instanceof Instance && (Array.isArray(obj) || typeof obj === "string") && idx.cls === this.preludeName("slice"))
+      return this.call(this.preludeName(typeof obj === "string" ? "__slice_string" : "__slice_array"), [obj, idx]);
     if (Array.isArray(obj)) return obj[this.idxNum(idx, obj.length)];
     if (obj instanceof Tuple) return obj.items[this.idxNum(idx, obj.items.length)];
     if (typeof obj === "string") {
@@ -2984,6 +3637,31 @@ class Interp {
   }
 
   /* ---------------- calls */
+  // Named arguments moved to their parameters' positions; a parameter left out before a later
+  // given one is ABSENT, which the callee treats as not passed.
+  bindNamed(f, positional, named) {
+    let params, what;
+    if (f instanceof Bound || f instanceof FwFunc) {
+      const fn = f instanceof Bound ? f.fn : f;
+      params = fn.params; what = fn.cls && fn.name !== "lambda" ? `${fn.cls.name}.${fn.name}` : fn.name;
+    } else if (f instanceof FwClass) {
+      const init = findMethod(f, "init");
+      params = init ? init.params : this.allFields(f).map(x => ({ name: x.name, def: x.def || true })); what = f.name;
+    } else fail("TypeError", "named arguments (name=value) work in calls of functions, methods, and constructors");
+    if (positional.length > params.length) fail("TypeError", `too many arguments to ${what}`);
+    const out = positional.slice(), given = positional.map(() => true);
+    for (const [name, v] of named) {
+      const at = params.findIndex(p => p.name === name);
+      if (at < 0) fail("TypeError", `${what} has no parameter '${name}'${params.length ? ` (it takes ${params.map(p => p.name).join(", ")})` : ""}`);
+      if (given[at]) fail("TypeError", `argument '${name}' is given twice`);
+      given[at] = true; out[at] = v;
+    }
+    for (let i = 0; i < out.length; i++) if (!given[i]) {
+      if (!params[i].def && !(f instanceof FwClass)) fail("TypeError", `missing argument '${params[i].name}' to ${what}`);
+      out[i] = ABSENT;
+    }
+    return out;
+  }
   call(f, args) {
     this.tick();
     if (f instanceof Bound) return this.invoke(f.fn, args, f.self);
@@ -3012,17 +3690,18 @@ class Interp {
     if (args.length > ps.length) fail("RuntimeError", `${fn.name} takes ${ps.length} argument${ps.length === 1 ? "" : "s"}, got ${args.length}`);
     for (let i = 0; i < ps.length; i++) {
       let v;
-      if (i < args.length) v = args[i];
+      if (i < args.length && args[i] !== ABSENT) v = args[i];
       else if (ps[i].def) v = this.eval(ps[i].def, fn.closure);
       else fail("RuntimeError", `${fn.name} is missing argument '${ps[i].name}'`);
       s.def(ps[i].name, this.coerce(v, ps[i].type));
     }
-    const prevCls = this.curCls, prevSettle = this.settle;
+    const prevCls = this.curCls, prevSettle = this.settle, depth = this.stack.length;
     this.curCls = frame.cls;
     this.settle = null;  // a deferred `when` is checked between the statements after it, not inside calls
+    this.stack.push({ name: fn.cls && fn.name !== "lambda" ? `${fn.cls.name}.${fn.name === "init" ? "constructor" : fn.name}` : fn.name, call: this.at });
     try { this.execBlock(fn.body, s); }
     catch (e) { if (e instanceof ReturnSig) return e.v; throw e; }
-    finally { this.curCls = prevCls; this.settle = prevSettle; }
+    finally { this.curCls = prevCls; this.settle = prevSettle; this.stack.length = depth; }
     return null;
   }
   // Destructors of the instances still alive run as the program ends (JavaScript cannot see
@@ -3056,7 +3735,7 @@ class Interp {
     const fields = this.allFields(cls);
     if (args.length > fields.length) fail("RuntimeError", `${cls.name} takes at most ${fields.length} arguments, got ${args.length}`);
     fields.forEach((f, i) => {
-      if (i < args.length) o.f.set(f.name, this.coerce(args[i], f.type));
+      if (i < args.length && args[i] !== ABSENT) o.f.set(f.name, this.coerce(args[i], f.type));
       else if (!o.f.has(f.name)) {
         if (f.def) o.f.set(f.name, this.coerce(this.eval(f.def, cls.scope), f.type));
         else fail("RuntimeError", `${cls.name}(...) is missing required field '${f.name}'`);
@@ -3168,8 +3847,9 @@ class Interp {
       if (v instanceof FwSet) return "{" + v.items().map(x => this.show(x, true, seen)).join(", ") + "}";
       if (v instanceof ResultVal) return `Result.${v.ok ? "ok" : "error"}(${this.show(v.v, true, seen)})`;
       if (v instanceof Instance) {
-        const ts = !nested && findMethod(v.cls, "to_string");
-        if (ts) return this.call(new Bound(ts, v), []);
+        // inside collections too, as the compiler and Flywheel Lite print them
+        const ts = findMethod(v.cls, "to_string");
+        if (ts && !ts.params.length) return this.call(new Bound(ts, v), []);
         return `${v.cls.name}(${this.allFields(v.cls).map(f => `${f.name}=${this.show(v.f.get(f.name), true, seen)}`).join(", ")})`;
       }
       if (v instanceof Window) return "desktop.window";
@@ -3402,6 +4082,9 @@ Interp.prototype.declareUnits = function (stmts, module, visible) {
 };
 // Library modules written in Flywheel (FW_LIBRARIES): run once in their own scope, their public
 // declarations become the module's members and their components are reached as <name.tag>.
+const LEGACY_TYPE_NAMES = [["bigint", "BigInt"], ["generator", "Generator"], ["decimal", "Decimal"], ["rounding", "Rounding"],
+  ["url", "Url"], ["level", "Level"], ["spec", "Spec"], ["usage", "Usage"], ["parsed", "Parsed"], ["parser", "Parser"],
+  ["node", "Node"], ["mat4", "Mat4"], ["quat", "Quat"]];
 Interp.prototype.loadLibrary = function (name) {
   const prog = parse(FW_LIBRARIES[name], name + ".fw");
   const scope = new Scope(this.global, null);
@@ -3411,8 +4094,11 @@ Interp.prototype.loadLibrary = function (name) {
   const saved = this.line;
   for (const st of prog) if (st.k !== "Component") this.execStmt(st, scope);
   this.line = saved;
+  // the capitalized names library types had before Flywheel 2.35 (random.Generator, vecmath.Mat4)
+  for (const [lower, upper] of LEGACY_TYPE_NAMES) if (scope.vars.has(lower) && !scope.vars.has(upper)) scope.vars.set(upper, scope.vars.get(lower));
   const hidden = new Set(prog.filter(st => st.private || st.isPrivate || (st.mods && st.mods.private)).map(st => st.name));
-  this.modules[name] = new Module(name, new Map([...scope.vars].filter(([k]) => !hidden.has(k))));
+  hidden.delete(undefined);
+  this.modules[name] = new Module(name, new LiveMembers(scope.vars, hidden));
 };
 // `import metric` / `imperial` / `time`: their namespaces become visible under the import's name.
 Interp.prototype.loadUnitLibrary = function (name, alias, visible) {
@@ -3524,10 +4210,14 @@ Interp.prototype.unitBinary = function (op, a, b) {
       const converted = this.unitAcross(b, a.ns, a.unit);
       if (converted) return this.unitBinary(op, new Quantity(a.ns, Number(a.amount), a.unit), converted);
     }
-    if (a.ns === b.ns && (op === "+" || op === "-" || op === "/" || comparison)) {
+    if (a.ns === b.ns && (op === "+" || op === "-" || op === "%" || op === "/" || comparison)) {
       const j = a.ns.factors[a.unit].value <= b.ns.factors[b.unit].value ? a.unit : b.unit;
       if (op === "/") return this.unitReal(a, j) / this.unitReal(b, j);
       const ints = typeof a.amount === "bigint" && typeof b.amount === "bigint";
+      if (op === "%") {       // the remainder in the finer unit, with the dividend's sign
+        if (ints) { const x = this.unitExact(a, j), y = this.unitExact(b, j); if (y === 0n) fail("NumericError", "integer division by zero"); return new Quantity(a.ns, x % y, j); }
+        return new Quantity(a.ns, this.unitReal(a, j) % this.unitReal(b, j), j);
+      }
       if (op === "+" || op === "-") {
         if (ints) { const x = this.unitExact(a, j), y = this.unitExact(b, j); return new Quantity(a.ns, ck(op === "+" ? x + y : x - y), j); }
         const x = this.unitReal(a, j), y = this.unitReal(b, j);
@@ -3548,7 +4238,7 @@ Interp.prototype.unitBinary = function (op, a, b) {
       return new Quantity(rel.ns, (op === "*" ? bx * by : bx / by) * rel.k / rel.ns.factors[rel.unit].value, rel.unit);
     }
     if (a.ns !== b.ns) fail("CastError", `cannot use ${op} on ${both}: they are in different unit namespaces`);
-    fail("CastError", `operator ${op} is not defined for quantities; use + - * / and comparisons`);
+    fail("CastError", `operator ${op} is not defined for quantities; use + - * / % and comparisons`);
   }
   const q = qa ? a : b, n = qa ? b : a;
   if (!isNum(n)) {
@@ -3708,6 +4398,48 @@ Interp.prototype.installBuiltins = function () {
   N("set", ([v]) => { const s = new FwSet(); if (v !== undefined) for (const x of I.toItems(v, true)) s.add(I, x); return s; }, (targs, [v]) => I.castTo({ name: "set", args: targs }, v === undefined ? [] : v));
   N("map", ([v]) => v === undefined ? new FwMap() : I.castTo({ name: "map" }, v), (targs, [v]) => I.castTo({ name: "map", args: targs }, v === undefined ? [] : v));
   N("weak", ([v]) => v);
+  // deep_copy: everything a value reaches, keeping its shape (shared references and cycles
+  // stay shared and cyclic in the copy). Strings, quantities, functions, classes, modules,
+  // elements, and instances of classes with a destructor are shared, as in the compiler.
+  N("deep_copy", ([v]) => {
+    const seen = new Map();
+    const copy = x => {
+      if (x === null || typeof x !== "object") return x;
+      if (seen.has(x)) return seen.get(x);
+      if (Array.isArray(x)) {
+        const out = []; seen.set(x, out);
+        for (const item of x) out.push(copy(item));
+        if (x.frozen) out.frozen = true;
+        return out;
+      }
+      if (x instanceof Tuple) { const out = new Tuple([]); seen.set(x, out); for (const item of x.items) out.items.push(copy(item)); return out; }
+      if (x instanceof FwMap) {
+        const out = new FwMap(); seen.set(x, out);
+        for (const [slot, ent] of x.m) out.m.set(slot, { k: copy(ent.k), v: copy(ent.v) });
+        out.seq = x.seq; out.frozen = x.frozen;
+        return out;
+      }
+      if (x instanceof FwSet) {
+        const out = new FwSet(); seen.set(x, out);
+        for (const [slot, ent] of x.m.m) out.m.m.set(slot, { k: copy(ent.k), v: ent.v });
+        out.m.seq = x.m.seq; out.frozen = x.frozen;
+        return out;
+      }
+      if (x instanceof Instance) {
+        if (mro(x.cls).some(c => c.methods.has("$destroy"))) return x;
+        const out = new Instance(x.cls); seen.set(x, out);
+        for (const [k, fv] of x.f) out.f.set(k, copy(fv));
+        return out;
+      }
+      if (x instanceof ResultVal) { const out = new ResultVal(x.ok, null); seen.set(x, out); out.v = copy(x.v); return out; }
+      if (x instanceof JsonVal) {
+        const tree = t => Array.isArray(t) ? t.map(tree) : t && typeof t === "object" ? Object.fromEntries(Object.entries(t).map(([k, e]) => [k, tree(e)])) : t;
+        const out = new JsonVal(tree(x.v)); seen.set(x, out); return out;
+      }
+      return x;
+    };
+    return copy(v === undefined ? null : v);
+  });
   B.set("Result", new Module("Result", new Map([
     ["ok", new Native("Result.ok", ([v]) => new ResultVal(true, v === undefined ? null : v))],
     ["error", new Native("Result.error", ([v]) => new ResultVal(false, v === undefined ? null : v))],
@@ -3882,6 +4614,15 @@ function cloneEl(el, deep) {
 function makeModules(I) {
   const mod = (name, obj) => new Module(name, new Map(Object.entries(obj).map(([k, v]) => [k, typeof v === "function" ? new Native(name + "." + k, v) : v])));
   const num = x => Number(x);
+  // math.min, max and clamp take quantities of one namespace too (math.min(3s, 500ms) is 500ms)
+  const quantities = (name, vals) => {
+    if (!vals.some(v => v instanceof Quantity)) return false;
+    for (const v of vals) {
+      if (!(v instanceof Quantity)) fail("TypeError", `math.${name} cannot mix ${I.typeName(vals[0])} and ${I.typeName(v)}; give every value a unit`);
+      if (v.ns !== vals[0].ns) fail("TypeError", `math.${name} needs quantities of one namespace, not ${I.typeName(vals[0])} and ${I.typeName(v)}`);
+    }
+    return true;
+  };
   const keepType = (vals, f) => vals.every(x => typeof x === "bigint") ? f(vals) : Number(f(vals.map(Number)));
   const math = mod("math", {
     PI: Math.PI, TAU: Math.PI * 2, E: Math.E, INF: Infinity, NAN: NaN,
@@ -3893,10 +4634,12 @@ function makeModules(I) {
     floor: ([x]) => Math.floor(num(x)), ceil: ([x]) => Math.ceil(num(x)), trunc: ([x]) => Math.trunc(num(x)),
     round: ([x]) => { const v = num(x); return Math.sign(v) * Math.round(Math.abs(v)); },
     is_nan: ([x]) => Number.isNaN(num(x)), is_finite: ([x]) => Number.isFinite(num(x)),
-    abs: ([x]) => typeof x === "bigint" ? ck(x < 0n ? -x : x) : Math.abs(x),
-    min: args => keepType(args, a => a.reduce((m, x) => x < m ? x : m)),
-    max: args => keepType(args, a => a.reduce((m, x) => x > m ? x : m)),
-    clamp: ([x, lo, hi]) => keepType([x, lo, hi], ([a, b, c]) => a < b ? b : a > c ? c : a),
+    abs: ([x]) => x instanceof Quantity ? new Quantity(x.ns, x.amount < 0 ? -x.amount : x.amount, x.unit)
+      : typeof x === "bigint" ? ck(x < 0n ? -x : x) : Math.abs(x),
+    min: args => quantities("min", args) ? args.reduce((m, x) => I.cmp(x, m) < 0 ? x : m) : keepType(args, a => a.reduce((m, x) => x < m ? x : m)),
+    max: args => quantities("max", args) ? args.reduce((m, x) => I.cmp(x, m) > 0 ? x : m) : keepType(args, a => a.reduce((m, x) => x > m ? x : m)),
+    clamp: ([x, lo, hi]) => quantities("clamp", [x, lo, hi]) ? (I.cmp(x, lo) < 0 ? lo : I.cmp(x, hi) > 0 ? hi : x)
+      : keepType([x, lo, hi], ([a, b, c]) => a < b ? b : a > c ? c : a),
     random: () => I.rng(),
     random_int: ([lo, hi]) => lo + BigInt(Math.floor(I.rng() * Number(hi - lo + 1n))),
     seed: ([n]) => { I.rng = mulberry32(Number(BigInt.asUintN(32, n))); return null; },
@@ -3921,6 +4664,8 @@ function makeModules(I) {
     for (let i = items.length - 1; i > 0; i--) { const j = Number(rint(0n, BigInt(i))); [items[i], items[j]] = [items[j], items[i]]; }
     return items;
   };
+  // hot: hot reload belongs to the compiler (flywheel --hot); here it never reloads
+  const hot = mod("hot", { reload: () => false, enabled: () => false });
   const random = mod("random", {
     seed: ([n]) => { I.rng = mulberry32(Number(BigInt.asUintN(32, n))); return null; },
     random: () => I.rng(),
@@ -4030,6 +4775,8 @@ function makeModules(I) {
   json.members.set("decode", dec);
   const b64 = s => typeof btoa === "function" ? btoa(String.fromCharCode(...new TextEncoder().encode(s))) : Buffer.from(s).toString("base64");
   const unb64 = s => { try { return new TextDecoder().decode(Uint8Array.from(atob(s), c => c.charCodeAt(0))); } catch (e) { fail("ValueError", "invalid base64"); } };
+  const utf8 = s => new TextEncoder().encode(s);
+  const fromBytes = b => { try { return new TextDecoder("utf-8", { fatal: true }).decode(b); } catch (e) { return String.fromCharCode(...b); } };
   const encoding = mod("encoding", {
     base64_encode: ([s]) => b64(s), base64_decode: ([s]) => unb64(s),
     base64url_encode: ([s]) => b64(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
@@ -4037,6 +4784,13 @@ function makeModules(I) {
     hex_encode: ([s]) => [...new TextEncoder().encode(s)].map(b => b.toString(16).padStart(2, "0")).join(""),
     hex_decode: ([s]) => new TextDecoder().decode(Uint8Array.from(s.match(/../g) || [], h => parseInt(h, 16))),
     url_encode: ([s]) => encodeURIComponent(s), url_decode: ([s]) => decodeURIComponent(s.replace(/\+/g, " ")),
+    // byte helpers: a string's bytes are its UTF-8 encoding; results that are not valid UTF-8 keep
+    // each byte as one character (Latin-1), as a JavaScript string cannot hold raw bytes
+    byte_length: ([s]) => BigInt(utf8(s).length),
+    byte_at: ([s, i]) => { const b = utf8(s); let k = Number(i); if (k < 0) k += b.length; if (k < 0 || k >= b.length) fail("IndexError", `byte index ${i} out of range`); return BigInt(b[k]); },
+    byte_slice: ([s, a, z]) => { const b = utf8(s), n = b.length; const at = v => { v = Number(v); v = v < 0 ? v + n : v; return Math.max(0, Math.min(n, v)); }; return fromBytes(b.slice(at(a), z === undefined ? n : at(z))); },
+    byte: ([n]) => { const v = Number(n); if (!(v >= 0 && v <= 255)) fail("ValueError", "a byte is 0 to 255"); return String.fromCharCode(v); },
+    xor: ([s, k]) => { const b = utf8(s), key = utf8(k); if (!key.length) fail("ValueError", "encoding.xor needs a non-empty key"); return fromBytes(b.map((x, i) => x ^ key[i % key.length])); },
   });
   const uuid = mod("uuid", {
     v4: () => { const b = new Uint8Array(16); (typeof crypto !== "undefined" ? crypto : require("crypto").webcrypto).getRandomValues(b); b[6] = b[6] & 0x0f | 0x40; b[8] = b[8] & 0x3f | 0x80; const h = [...b].map(x => x.toString(16).padStart(2, "0")).join(""); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; },
@@ -4071,6 +4825,26 @@ function makeModules(I) {
     window: ([title]) => { const w = new Window(title === undefined ? "Flywheel" : title); return w; },
   });
   const os = mod("os", { args: () => I.argv.slice(), env: () => "", exit: ([c]) => { throw new ExitSig(Number(c || 0n)); } });
+  // io: text without a newline goes to opts.write, else process.stdout under Node with no opts.print,
+  // else it is collected into lines for opts.print
+  let partial = "";
+  const node = typeof process !== "undefined" && process.stdout && typeof process.stdout.write === "function";
+  const write = (text, error) => {
+    if (I.opts.write) return I.opts.write(text, error);
+    if (!I.opts.print && node) { (error ? process.stderr : process.stdout).write(text); return; }
+    if (error) { console.error(text); return; }
+    const lines = (partial + text).split("\n");
+    partial = lines.pop();
+    for (const line of lines) I.out(line);
+  };
+  const io = mod("io", {
+    write: ([t]) => { write(I.show(t, false)); return null; },
+    write_line: ([t]) => { write(I.show(t === undefined ? "" : t, false) + "\n"); return null; },
+    write_error: ([t]) => { write(I.show(t, false), true); return null; },
+    flush: () => { if (partial && !I.opts.write && (I.opts.print || !node)) { I.out(partial); partial = ""; } return null; },
+    read_line: () => I.stdin && I.stdin.length ? I.stdin.shift() : null,
+    read_all: () => { const rest = I.stdin ? I.stdin.join("\n") : ""; if (I.stdin) I.stdin.length = 0; return rest; },
+  });
   // Runs another file in a fresh interpreter and returns its top-level return value as json.value.
   const runFile = (file, args, quiet) => {
     const code = hostFile(I, "read", file, undefined, "ProcessError");
@@ -4106,7 +4880,7 @@ function makeModules(I) {
     write: ([p, t]) => { hostFile(I, "write", str(I, p), str(I, t)); return null; },
     exists: ([p]) => { try { hostFile(I, "read", str(I, p)); return true; } catch (e) { if (e instanceof FwThrow) return false; throw e; } },
   });
-  return { math, random, collections, time, regex, json, encoding, uuid, testing, html, svg: html, web, desktop, os, flywheel, fs: fsmod };
+  return { math, random, collections, time, regex, json, encoding, uuid, testing, html, svg: html, web, desktop, os, io, flywheel, fs: fsmod, hot };
 }
 // Lenient HTML reader for html.parse: lower-cased names, implicit closes, raw text elements.
 function parseHtml(I, text) {
@@ -4175,7 +4949,15 @@ function sortKeys(v) {
  * copies them in): cogwheel. */
 const FW_LIBRARIES = {
 /* BEGIN LIBRARIES */
-  cogwheel: "# Cogwheel: configuration written as Markdown (.cw files).\n#\n# A .cw file is ordinary Markdown. Headings (`#` to `######`) open nested sections named by\n# their text, a quote line with `=` in it (`> name = danny`) is an entry, and everything else is\n# text. Fenced code blocks are text. Reading and writing a file keeps it as written: only the\n# entries you change are rewritten.\n#\n#     import cogwheel\n#     var conf = cogwheel.confile(\"main.cw\")\n#     print conf[\"#Main\"][\"#User Section\"][\">name\"]\n#     print conf.getById(\"User Section\").get(\"name\")\n#     print conf.selectorAll()[\">email\"]\n#\n# See https://github.com/pmorphia/cogwheel for the format.\nimport fs\n\nelements cogwheel_markup\n    cw-doc: *\n    cw-heading: name\n    cw-rawstr: *\n    cw-conf void: key, value\nend\n\n# Markup that builds a document: <cogwheel.cw><cogwheel.heading name=\"Main\">\n# <cogwheel.rawstr>Text</cogwheel.rawstr><cogwheel.conf key=\"name\" value=\"danny\">\n# </cogwheel.heading></cogwheel.cw>. `cogwheel.from_markup` turns it into a Node.\ncomponent cw = <cw-doc>{attr inner}</cw-doc>\ncomponent heading = <cw-heading name={attr name}>{attr inner}</cw-heading>\ncomponent rawstr = <cw-rawstr>{attr inner}</cw-rawstr>\ncomponent conf = <cw-conf key={attr key} value={attr value} />\n\n# A part of a document. `kind` is \"document\", \"section\", \"entry\", \"text\", or \"all\" (the view\n# returned by selectorAll, which searches every level).\nclass Node\n    string kind\n    # A section's heading text, or an entry's key.\n    string name = \"\"\n    # An entry's value.\n    string value = \"\"\n    # A section's heading level (1 to 6); 0 for the document.\n    int level = 0\n    # The source text of this node itself, with its line breaks: a heading line, an entry\n    # line, or the lines of a text block. Empty for an entry or heading that was changed.\n    string raw = \"\"\n    Node[] children = []\n    # The file a document was read from.\n    string file = \"\"\n\n    # `[\"#Name\"]` is the section named Name, `[\">key\"]` (or `[\"key\"]`) the entry key. Missing\n    # parts raise KeyError.\n    function operator [](string selector) returns Node\n        var found = this.find(selector)\n        if found == null do\n            throw KeyError(\"no {describe(selector)} in {this.label()}\")\n        end\n        return found\n    end\n\n    # The first match of a selector, or null.\n    function find(string selector) returns Node?\n        var want = parse_selector(selector)\n        bool deep = this.kind == \"all\"\n        return search(this.children, want[0], want[1], deep)\n    end\n\n    function has(string selector) returns bool\n        return this.find(selector) != null\n    end\n\n    # Every match of a selector, at this level (or every level, for selectorAll).\n    function find_all(string selector) returns Node[]\n        var want = parse_selector(selector)\n        Node[] out = []\n        collect(this.children, want[0], want[1], this.kind == \"all\", out)\n        return out\n    end\n\n    # The section with this name at any depth.\n    function getById(string id) returns Node\n        var found = search(this.children, \"section\", id.trim(), true)\n        if found == null do\n            throw KeyError(\"no section '{id}' in {this.label()}\")\n        end\n        return found\n    end\n    function get_by_id(string id) returns Node\n        return this.getById(id)\n    end\n\n    # A view of this node whose selectors search every level below it.\n    function selectorAll returns Node\n        return Node(\"all\", this.name, \"\", this.level, \"\", [this])\n    end\n    function selector_all returns Node\n        return this.selectorAll()\n    end\n\n    # Entry values. get raises KeyError when the entry is missing.\n    function get(string key) returns string\n        return this[entry_selector(key)].value\n    end\n    function get_or(string key, string fallback) returns string\n        var found = this.find(entry_selector(key))\n        if found == null do\n            return fallback\n        end\n        return found.value\n    end\n    function get_int(string key) returns int\n        var v = this.get(key).replace(\"_\", \"\")\n        try\n            return int(v)\n        catch Error e\n            throw ValueError(\"cogwheel entry '{key}' is not an integer: {v}\")\n        end\n    end\n    function get_float(string key) returns double\n        var v = this.get(key).replace(\"_\", \"\")\n        try\n            return double(v)\n        catch Error e\n            throw ValueError(\"cogwheel entry '{key}' is not a number: {v}\")\n        end\n    end\n    function get_bool(string key) returns bool\n        var v = this.get(key).lower()\n        if v == \"true\" or v == \"yes\" or v == \"on\" or v == \"1\" do\n            return true\n        end\n        if v == \"false\" or v == \"no\" or v == \"off\" or v == \"0\" do\n            return false\n        end\n        throw ValueError(\"cogwheel entry '{key}' is not true or false: {v}\")\n    end\n    # A comma-separated value, optionally in brackets: `> tags = [a, b, c]`.\n    function get_list(string key) returns string[]\n        return split_list(this.get(key))\n    end\n\n    # The sections, entries, and text blocks directly inside this one.\n    function sections returns Node[]\n        return this.children.filter(function(Node n) => n.kind == \"section\")\n    end\n    function entries returns Node[]\n        return this.children.filter(function(Node n) => n.kind == \"entry\")\n    end\n    function keys returns string[]\n        return this.entries().map(function(Node n) => n.name)\n    end\n    # The text directly in this section (or a text block's own text), without entries.\n    function text returns string\n        if this.kind == \"text\" do\n            return this.raw.trim()\n        end\n        string[] parts = []\n        for child in this.children do\n            if child.kind == \"text\" and child.raw.trim() != \"\" do\n                parts.push(child.raw.trim())\n            end\n        end\n        return \"\\n\\n\".join(parts)\n    end\n\n    # Sets an entry of this section, adding it after the last entry (or the text) when missing.\n    function set(string key, string value) returns Node\n        var found = this.find(entry_selector(key))\n        if found != null do\n            var n = found\n            n.value = value\n            n.raw = \"\"\n            return this\n        end\n        if this.kind == \"all\" do\n            throw ValueError(\"set needs a section, not a selectorAll view\")\n        end\n        int at = 0\n        for i, child in this.children do\n            if child.kind == \"section\" do\n                break\n            end\n            at = i + 1\n        end\n        Node[] added = [Node(\"entry\", key.trim(), value)]\n        this.insert_block(at, added)\n        return this\n    end\n\n    # Adds a subsection at the end of this one and returns it.\n    function add_section(string name) returns Node\n        var section = Node(\"section\", name.trim(), \"\", min_level(this.level + 1))\n        this.insert_block(this.children.length, [section])\n        return section\n    end\n\n    # Adds a text block (a paragraph) after the entries and text of this section.\n    function add_text(string text) returns Node\n        int at = 0\n        for i, child in this.children do\n            if child.kind == \"section\" do\n                break\n            end\n            at = i + 1\n        end\n        this.insert_block(at, [Node(\"text\", \"\", \"\", 0, text.trim() + \"\\n\")])\n        return this\n    end\n\n    # Removes the first match of a selector; whether there was one.\n    function remove(string selector) returns bool\n        var want = parse_selector(selector)\n        return remove_from(this, want[0], want[1], this.kind == \"all\")\n    end\n\n    # Every entry at every level, keyed by section path and key: \"Main.User Section.name\".\n    function to_map returns map<string, string>\n        map<string, string> out = {}\n        flatten(this, \"\", out)\n        return out\n    end\n\n    # The .cw text of this node: a document or section as written (with any changes), an\n    # entry's line, a text block's lines.\n    function source returns string\n        string out = \"\"\n        if this.kind == \"all\" do\n            return this.children[0].source()\n        end\n        if this.kind == \"section\" do\n            out = this.raw if this.raw != \"\" else \"#\".repeat(this.level) + \" \" + this.name + \"\\n\"\n        else if this.kind == \"document\" do\n            out = this.raw\n        else if this.kind == \"entry\" do\n            return this.raw if this.raw != \"\" else entry_line(this.name, this.value)\n        else if this.kind == \"text\" do\n            return this.raw\n        end\n        for child in this.children do\n            out += child.source()\n        end\n        return out\n    end\n\n    # Writes a document to a file: the one it was read from when no path is given.\n    function save(string path = \"\") returns void\n        var target = path if path != \"\" else this.file\n        if target == \"\" do\n            throw ValueError(\"save needs a path for a document that was not read from a file\")\n        end\n        fs.write(target, this.source())\n    end\n\n    # An entry formats as its value, a text block as its text, anything else as .cw text.\n    function to_string returns string\n        if this.kind == \"entry\" do\n            return this.value\n        end\n        if this.kind == \"text\" do\n            return this.text()\n        end\n        return this.source()\n    end\n\n    function label returns string\n        if this.kind == \"section\" do\n            return \"section '{this.name}'\"\n        end\n        if this.kind == \"all\" do\n            return this.children[0].label()\n        end\n        if this.file != \"\" do\n            return this.file\n        end\n        return \"the document\"\n    end\n\n    # Inserts nodes at a child position, keeping a blank line between blocks.\n    function insert_block(int at, Node[] nodes) returns void\n        Node[] before = []\n        Node[] after = []\n        for i, child in this.children do\n            if i < at do\n                before.push(child)\n            else do\n                after.push(child)\n            end\n        end\n        bool needs_gap = false\n        if before.length > 0 do\n            var last = before[before.length - 1]\n            needs_gap = not ends_blank(last)\n        else if this.kind == \"section\" do\n            needs_gap = true\n        end\n        if needs_gap and (before.length > 0 or this.kind == \"section\") do\n            before.push(Node(\"text\", \"\", \"\", 0, \"\\n\"))\n        end\n        for n in nodes do\n            before.push(n)\n        end\n        if after.length > 0 and not starts_blank(after[0]) do\n            before.push(Node(\"text\", \"\", \"\", 0, \"\\n\"))\n        end\n        for n in after do\n            before.push(n)\n        end\n        this.children = before\n    end\nend\n\nprivate function min_level(int level) returns int\n    return level if level <= 6 else 6\nend\n\nprivate function ends_blank(Node n) returns bool\n    if n.kind == \"section\" do\n        if n.children.length == 0 do\n            return false\n        end\n        return ends_blank(n.children[n.children.length - 1])\n    end\n    return n.kind == \"text\" and (n.raw.trim() == \"\" or n.raw.ends_with(\"\\n\\n\"))\nend\n\nprivate function starts_blank(Node n) returns bool\n    return n.kind == \"text\" and n.raw.lines().length > 0 and n.raw.lines()[0].trim() == \"\"\nend\n\n# \"#Name\" is a section, \">key\" or \"key\" an entry.\nprivate function parse_selector(string selector) returns string[]\n    var s = selector.trim()\n    if s.starts_with(\"#\") do\n        return [\"section\", s.slice(1).trim()]\n    end\n    if s.starts_with(\">\") do\n        return [\"entry\", s.slice(1).trim()]\n    end\n    return [\"entry\", s]\nend\n\nprivate function entry_selector(string key) returns string\n    var k = key.trim()\n    return k if k.starts_with(\">\") else \">\" + k\nend\n\nprivate function describe(string selector) returns string\n    var want = parse_selector(selector)\n    return \"{want[0]} '{want[1]}'\"\nend\n\nprivate function search(Node[] nodes, string kind, string name, bool deep) returns Node?\n    for n in nodes do\n        if n.kind == kind and n.name == name do\n            return n\n        end\n    end\n    if deep do\n        for n in nodes do\n            if n.kind == \"section\" or n.kind == \"document\" do\n                var found = search(n.children, kind, name, true)\n                if found != null do\n                    return found\n                end\n            end\n        end\n    end\n    return null\nend\n\nprivate function collect(Node[] nodes, string kind, string name, bool deep, Node[] out) returns void\n    for n in nodes do\n        if n.kind == kind and n.name == name do\n            out.push(n)\n        end\n        if deep and (n.kind == \"section\" or n.kind == \"document\") do\n            collect(n.children, kind, name, true, out)\n        end\n    end\nend\n\nprivate function remove_from(Node parent, string kind, string name, bool deep) returns bool\n    for i, n in parent.children do\n        if n.kind == kind and n.name == name do\n            Node[] kept = []\n            for j, other in parent.children do\n                if j != i do\n                    kept.push(other)\n                end\n            end\n            parent.children = kept\n            return true\n        end\n    end\n    if deep do\n        for n in parent.children do\n            if (n.kind == \"section\" or n.kind == \"document\") and remove_from(n, kind, name, true) do\n                return true\n            end\n        end\n    end\n    return false\nend\n\nprivate function flatten(Node n, string prefix, map<string, string> out) returns void\n    for child in n.children do\n        if child.kind == \"entry\" do\n            out[prefix + child.name] = child.value\n        else if child.kind == \"section\" do\n            flatten(child, prefix + child.name + \".\", out)\n        else if child.kind == \"document\" do\n            flatten(child, prefix, out)\n        end\n    end\nend\n\nprivate function split_list(string value) returns string[]\n    var v = value.trim()\n    if v.starts_with(\"[\") and v.ends_with(\"]\") do\n        v = v.slice(1, v.length - 1)\n    end\n    string[] out = []\n    if v.trim() == \"\" do\n        return out\n    end\n    # split on commas outside quotes\n    string item = \"\"\n    bool quoted = false\n    bool escaped = false\n    for c in v do\n        if escaped do\n            escaped = false\n        else if quoted and c == '\\\\' do\n            escaped = true\n        else if c == '\"' do\n            quoted = not quoted\n        else if c == ',' and not quoted do\n            out.push(unquote(item))\n            item = \"\"\n            continue\n        end\n        item += string(c)\n    end\n    out.push(unquote(item))\n    return out\nend\n\n# A value is written as is, or in double quotes when it has surrounding spaces, quotes, or\n# line breaks: `> greeting = \"  hi\\n\"`.\nfunction quote(string value) returns string\n    bool plain = value == value.trim() and value != \"\" and not value.starts_with(\"\\\"\") and\n        not value.contains(\"\\n\") and not value.contains(\"\\r\")\n    if plain do\n        return value\n    end\n    var escaped = value.replace(\"\\\\\", \"\\\\\\\\\").replace(\"\\\"\", \"\\\\\\\"\").replace(\"\\n\", \"\\\\n\")\n    escaped = escaped.replace(\"\\r\", \"\\\\r\").replace(\"\\t\", \"\\\\t\")\n    return \"\\\"\" + escaped + \"\\\"\"\nend\n\n# The value an entry's text stands for: quoted values have their escapes read.\nfunction unquote(string text) returns string\n    var t = text.trim()\n    if t.length < 2 or not t.starts_with(\"\\\"\") or not t.ends_with(\"\\\"\") do\n        return t\n    end\n    var chars = t.slice(1, t.length - 1).chars()\n    string out = \"\"\n    int i = 0\n    while i < chars.length do\n        var c = chars[i]\n        if c == '\\\\' and i + 1 < chars.length do\n            i += 1\n            var e = chars[i]\n            if e == 'n' do\n                out += \"\\n\"\n            else if e == 't' do\n                out += \"\\t\"\n            else if e == 'r' do\n                out += \"\\r\"\n            else do\n                out += string(e)\n            end\n        else do\n            out += string(c)\n        end\n        i += 1\n    end\n    return out\nend\n\nprivate function entry_line(string key, string value) returns string\n    return \"> {key} = {quote(value)}\\n\"\nend\n\n# The heading level and text of a line (`## Name`), or level 0.\nprivate function heading_of(string line) returns string[]\n    var t = line.trim_start()\n    if line.length - t.length > 3 or not t.starts_with(\"#\") do\n        return [\"0\", \"\"]\n    end\n    int level = 0\n    while level < t.length and t[level] == '#' do\n        level += 1\n    end\n    if level > 6 or (level < t.length and t[level] != ' ' and t[level] != '\\t') do\n        return [\"0\", \"\"]\n    end\n    var name = t.slice(level).trim()\n    # an optional closing sequence: `## Name ##`\n    var stripped = name\n    while stripped.ends_with(\"#\") do\n        stripped = stripped.slice(0, stripped.length - 1)\n    end\n    if stripped == \"\" or stripped.ends_with(\" \") or stripped.ends_with(\"\\t\") do\n        name = stripped.trim()\n    end\n    return [string(level), name]\nend\n\n# The key and value of an entry line (`> key = value`), or an empty key.\nprivate function entry_of(string line) returns string[]\n    var t = line.trim_start()\n    if line.length - t.length > 3 or not t.starts_with(\">\") do\n        return [\"\", \"\"]\n    end\n    var body = t.slice(1)\n    var eq = body.find(\"=\")\n    if eq < 0 do\n        return [\"\", \"\"]\n    end\n    var key = body.slice(0, eq).trim()\n    if key == \"\" do\n        return [\"\", \"\"]\n    end\n    return [key, unquote(body.slice(eq + 1))]\nend\n\n# The fence a line opens or closes (``` or ~~~, three or more), or \"\".\nprivate function fence_of(string line) returns string\n    var t = line.trim_start()\n    if line.length - t.length > 3 do\n        return \"\"\n    end\n    for mark in [\"`\", \"~\"] do\n        if t.starts_with(mark.repeat(3)) do\n            int n = 0\n            while n < t.length and string(t[n]) == mark do\n                n += 1\n            end\n            return mark.repeat(n)\n        end\n    end\n    return \"\"\nend\n\nprivate function split_lines(string text) returns string[]\n    # lines with their line breaks, so the source joins back exactly\n    string[] out = []\n    string current = \"\"\n    for c in text do\n        current += string(c)\n        if c == '\\n' do\n            out.push(current)\n            current = \"\"\n        end\n    end\n    if current != \"\" do\n        out.push(current)\n    end\n    return out\nend\n\n# Reads .cw text.\nfunction parse(string text) returns Node\n    var doc = Node(\"document\")\n    Node[] stack = [doc]\n    string block = \"\"\n    string fence = \"\"\n    var body = text\n    if body.starts_with(\"\\u{FEFF}\") do\n        # kept as the document's own raw text, so it is written back\n        doc.raw = \"\\u{FEFF}\"\n        body = body.slice(1)\n    end\n    for line in split_lines(body) do\n        var bare = line.replace(\"\\r\", \"\").replace(\"\\n\", \"\")\n        if fence != \"\" do\n            block += line\n            var f = fence_of(bare)\n            if f != \"\" and f.starts_with(fence) and bare.trim() == f do\n                fence = \"\"\n            end\n            continue\n        end\n        var f = fence_of(bare)\n        if f != \"\" do\n            fence = f\n            block += line\n            continue\n        end\n        var h = heading_of(bare)\n        var e = entry_of(bare)\n        if h[0] == \"0\" and e[0] == \"\" do\n            block += line\n            continue\n        end\n        var top = stack[stack.length - 1]\n        if block != \"\" do\n            top.children.push(Node(\"text\", \"\", \"\", 0, block))\n            block = \"\"\n        end\n        if h[0] != \"0\" do\n            var level = int(h[0])\n            while stack.length > 1 and stack[stack.length - 1].level >= level do\n                stack.pop()\n            end\n            var section = Node(\"section\", h[1], \"\", level, line)\n            stack[stack.length - 1].children.push(section)\n            stack.push(section)\n        else do\n            top.children.push(Node(\"entry\", e[0], e[1], 0, line))\n        end\n    end\n    if block != \"\" do\n        stack[stack.length - 1].children.push(Node(\"text\", \"\", \"\", 0, block))\n    end\n    return doc\nend\n\n# Reads a .cw file.\nfunction confile(string path) returns Node\n    var doc = parse(fs.read(path))\n    doc.file = path\n    return doc\nend\n\nprivate function markup_source(element e, int depth) returns string\n    if e.tag == \"cw-heading\" do\n        var out = \"#\".repeat(min_level(depth + 1)) + \" \" + (e.get_attribute(\"name\") ?? \"\") + \"\\n\\n\"\n        for child in e.children do\n            out += markup_source(child, depth + 1)\n        end\n        return out\n    end\n    if e.tag == \"cw-rawstr\" do\n        return e.text_content.trim() + \"\\n\\n\"\n    end\n    if e.tag == \"cw-conf\" do\n        return entry_line(e.get_attribute(\"key\") ?? \"\", e.get_attribute(\"value\") ?? \"\") + \"\\n\"\n    end\n    string out = \"\"\n    for child in e.children do\n        out += markup_source(child, depth)\n    end\n    return out\nend\n\n# The .cw text of <cogwheel.cw> markup.\nfunction render(element e) returns string\n    return markup_source(e, 0).trim_end() + \"\\n\"\nend\n\n# A document from <cogwheel.cw> markup.\nfunction from_markup(element e) returns Node\n    return parse(render(e))\nend\n",
+  cogwheel: "# Cogwheel: configuration written as Markdown (.cw files).\n#\n# A .cw file is ordinary Markdown. Headings (`#` to `######`) open nested sections named by\n# their text, a quote line with `=` in it (`> name = danny`) is an entry, and everything else is\n# text. Fenced code blocks are text. Reading and writing a file keeps it as written: only the\n# entries you change are rewritten.\n#\n#     import cogwheel\n#     var conf = cogwheel.confile(\"main.cw\")\n#     print conf[\"#Main\"][\"#User Section\"][\">name\"]\n#     print conf.getById(\"User Section\").get(\"name\")\n#     print conf.selectorAll()[\">email\"]\n#\n# See https://github.com/pmorphia/cogwheel for the format.\nimport fs\n\nelements cogwheel_markup\n    cw-doc: *\n    cw-heading: name\n    cw-rawstr: *\n    cw-conf void: key, value\nend\n\n# Markup that builds a document: <cogwheel.cw><cogwheel.heading name=\"Main\">\n# <cogwheel.rawstr>Text</cogwheel.rawstr><cogwheel.conf key=\"name\" value=\"danny\">\n# </cogwheel.heading></cogwheel.cw>. `cogwheel.from_markup` turns it into a node.\ncomponent cw = <cw-doc>{attr inner}</cw-doc>\ncomponent heading = <cw-heading name={attr name}>{attr inner}</cw-heading>\ncomponent rawstr = <cw-rawstr>{attr inner}</cw-rawstr>\ncomponent conf = <cw-conf key={attr key} value={attr value} />\n\n# A part of a document. `kind` is \"document\", \"section\", \"entry\", \"text\", or \"all\" (the view\n# returned by selectorAll, which searches every level).\nclass node\n    string kind\n    # A section's heading text, or an entry's key.\n    string name = \"\"\n    # An entry's value.\n    string value = \"\"\n    # A section's heading level (1 to 6); 0 for the document.\n    int level = 0\n    # The source text of this node itself, with its line breaks: a heading line, an entry\n    # line, or the lines of a text block. Empty for an entry or heading that was changed.\n    string raw = \"\"\n    node[] children = []\n    # The file a document was read from.\n    string file = \"\"\n\n    # `[\"#Name\"]` is the section named Name, `[\">key\"]` (or `[\"key\"]`) the entry key. Missing\n    # parts raise KeyError.\n    function operator [](string selector) returns node\n        var found = this.find(selector)\n        if found == null do\n            throw KeyError(\"no {describe(selector)} in {this.label()}\")\n        end\n        return found\n    end\n\n    # The first match of a selector, or null.\n    function find(string selector) returns node?\n        var want = parse_selector(selector)\n        bool deep = this.kind == \"all\"\n        return search(this.children, want[0], want[1], deep)\n    end\n\n    function has(string selector) returns bool\n        return this.find(selector) != null\n    end\n\n    # Every match of a selector, at this level (or every level, for selectorAll).\n    function find_all(string selector) returns node[]\n        var want = parse_selector(selector)\n        node[] out = []\n        collect(this.children, want[0], want[1], this.kind == \"all\", out)\n        return out\n    end\n\n    # The section with this name at any depth.\n    function getById(string id) returns node\n        var found = search(this.children, \"section\", id.trim(), true)\n        if found == null do\n            throw KeyError(\"no section '{id}' in {this.label()}\")\n        end\n        return found\n    end\n    function get_by_id(string id) returns node\n        return this.getById(id)\n    end\n\n    # A view of this node whose selectors search every level below it.\n    function selectorAll returns node\n        return node(\"all\", this.name, \"\", this.level, \"\", [this])\n    end\n    function selector_all returns node\n        return this.selectorAll()\n    end\n\n    # Entry values. get raises KeyError when the entry is missing.\n    function get(string key) returns string\n        return this[entry_selector(key)].value\n    end\n    function get_or(string key, string fallback) returns string\n        var found = this.find(entry_selector(key))\n        if found == null do\n            return fallback\n        end\n        return found.value\n    end\n    function get_int(string key) returns int\n        var v = this.get(key).replace(\"_\", \"\")\n        try\n            return int(v)\n        catch Error e\n            throw ValueError(\"cogwheel entry '{key}' is not an integer: {v}\")\n        end\n    end\n    function get_float(string key) returns double\n        var v = this.get(key).replace(\"_\", \"\")\n        try\n            return double(v)\n        catch Error e\n            throw ValueError(\"cogwheel entry '{key}' is not a number: {v}\")\n        end\n    end\n    function get_bool(string key) returns bool\n        var v = this.get(key).lower()\n        if v == \"true\" or v == \"yes\" or v == \"on\" or v == \"1\" do\n            return true\n        end\n        if v == \"false\" or v == \"no\" or v == \"off\" or v == \"0\" do\n            return false\n        end\n        throw ValueError(\"cogwheel entry '{key}' is not true or false: {v}\")\n    end\n    # A comma-separated value, optionally in brackets: `> tags = [a, b, c]`.\n    function get_list(string key) returns string[]\n        return split_list(this.get(key))\n    end\n\n    # The sections, entries, and text blocks directly inside this one.\n    function sections returns node[]\n        return this.children.filter(function(node n) => n.kind == \"section\")\n    end\n    function entries returns node[]\n        return this.children.filter(function(node n) => n.kind == \"entry\")\n    end\n    function keys returns string[]\n        return this.entries().map(function(node n) => n.name)\n    end\n    # The text directly in this section (or a text block's own text), without entries.\n    function text returns string\n        if this.kind == \"text\" do\n            return this.raw.trim()\n        end\n        string[] parts = []\n        for child in this.children do\n            if child.kind == \"text\" and child.raw.trim() != \"\" do\n                parts.push(child.raw.trim())\n            end\n        end\n        return \"\\n\\n\".join(parts)\n    end\n\n    # Sets an entry of this section, adding it after the last entry (or the text) when missing.\n    function set(string key, string value) returns node\n        var found = this.find(entry_selector(key))\n        if found != null do\n            var n = found\n            n.value = value\n            n.raw = \"\"\n            return this\n        end\n        if this.kind == \"all\" do\n            throw ValueError(\"set needs a section, not a selectorAll view\")\n        end\n        int at = 0\n        for i, child in this.children do\n            if child.kind == \"section\" do\n                break\n            end\n            at = i + 1\n        end\n        node[] added = [node(\"entry\", key.trim(), value)]\n        this.insert_block(at, added)\n        return this\n    end\n\n    # Adds a subsection at the end of this one and returns it.\n    function add_section(string name) returns node\n        var section = node(\"section\", name.trim(), \"\", min_level(this.level + 1))\n        this.insert_block(this.children.length, [section])\n        return section\n    end\n\n    # Adds a text block (a paragraph) after the entries and text of this section.\n    function add_text(string text) returns node\n        int at = 0\n        for i, child in this.children do\n            if child.kind == \"section\" do\n                break\n            end\n            at = i + 1\n        end\n        this.insert_block(at, [node(\"text\", \"\", \"\", 0, text.trim() + \"\\n\")])\n        return this\n    end\n\n    # Removes the first match of a selector; whether there was one.\n    function remove(string selector) returns bool\n        var want = parse_selector(selector)\n        return remove_from(this, want[0], want[1], this.kind == \"all\")\n    end\n\n    # Every entry at every level, keyed by section path and key: \"Main.User Section.name\".\n    function to_map returns map<string, string>\n        map<string, string> out = {}\n        flatten(this, \"\", out)\n        return out\n    end\n\n    # The .cw text of this node: a document or section as written (with any changes), an\n    # entry's line, a text block's lines.\n    function source returns string\n        string out = \"\"\n        if this.kind == \"all\" do\n            return this.children[0].source()\n        end\n        if this.kind == \"section\" do\n            out = this.raw if this.raw != \"\" else \"#\".repeat(this.level) + \" \" + this.name + \"\\n\"\n        else if this.kind == \"document\" do\n            out = this.raw\n        else if this.kind == \"entry\" do\n            return this.raw if this.raw != \"\" else entry_line(this.name, this.value)\n        else if this.kind == \"text\" do\n            return this.raw\n        end\n        for child in this.children do\n            out += child.source()\n        end\n        return out\n    end\n\n    # Writes a document to a file: the one it was read from when no path is given.\n    function save(string path = \"\") returns void\n        var target = path if path != \"\" else this.file\n        if target == \"\" do\n            throw ValueError(\"save needs a path for a document that was not read from a file\")\n        end\n        fs.write(target, this.source())\n    end\n\n    # An entry formats as its value, a text block as its text, anything else as .cw text.\n    function to_string returns string\n        if this.kind == \"entry\" do\n            return this.value\n        end\n        if this.kind == \"text\" do\n            return this.text()\n        end\n        return this.source()\n    end\n\n    function label returns string\n        if this.kind == \"section\" do\n            return \"section '{this.name}'\"\n        end\n        if this.kind == \"all\" do\n            return this.children[0].label()\n        end\n        if this.file != \"\" do\n            return this.file\n        end\n        return \"the document\"\n    end\n\n    # Inserts nodes at a child position, keeping a blank line between blocks.\n    function insert_block(int at, node[] nodes) returns void\n        node[] before = []\n        node[] after = []\n        for i, child in this.children do\n            if i < at do\n                before.push(child)\n            else do\n                after.push(child)\n            end\n        end\n        bool needs_gap = false\n        if before.length > 0 do\n            var last = before[before.length - 1]\n            needs_gap = not ends_blank(last)\n        else if this.kind == \"section\" do\n            needs_gap = true\n        end\n        if needs_gap and (before.length > 0 or this.kind == \"section\") do\n            before.push(node(\"text\", \"\", \"\", 0, \"\\n\"))\n        end\n        for n in nodes do\n            before.push(n)\n        end\n        if after.length > 0 and not starts_blank(after[0]) do\n            before.push(node(\"text\", \"\", \"\", 0, \"\\n\"))\n        end\n        for n in after do\n            before.push(n)\n        end\n        this.children = before\n    end\nend\n\nprivate function min_level(int level) returns int\n    return level if level <= 6 else 6\nend\n\nprivate function ends_blank(node n) returns bool\n    if n.kind == \"section\" do\n        if n.children.length == 0 do\n            return false\n        end\n        return ends_blank(n.children[n.children.length - 1])\n    end\n    return n.kind == \"text\" and (n.raw.trim() == \"\" or n.raw.ends_with(\"\\n\\n\"))\nend\n\nprivate function starts_blank(node n) returns bool\n    return n.kind == \"text\" and n.raw.lines().length > 0 and n.raw.lines()[0].trim() == \"\"\nend\n\n# \"#Name\" is a section, \">key\" or \"key\" an entry.\nprivate function parse_selector(string selector) returns string[]\n    var s = selector.trim()\n    if s.starts_with(\"#\") do\n        return [\"section\", s.slice(1).trim()]\n    end\n    if s.starts_with(\">\") do\n        return [\"entry\", s.slice(1).trim()]\n    end\n    return [\"entry\", s]\nend\n\nprivate function entry_selector(string key) returns string\n    var k = key.trim()\n    return k if k.starts_with(\">\") else \">\" + k\nend\n\nprivate function describe(string selector) returns string\n    var want = parse_selector(selector)\n    return \"{want[0]} '{want[1]}'\"\nend\n\nprivate function search(node[] nodes, string kind, string name, bool deep) returns node?\n    for n in nodes do\n        if n.kind == kind and n.name == name do\n            return n\n        end\n    end\n    if deep do\n        for n in nodes do\n            if n.kind == \"section\" or n.kind == \"document\" do\n                var found = search(n.children, kind, name, true)\n                if found != null do\n                    return found\n                end\n            end\n        end\n    end\n    return null\nend\n\nprivate function collect(node[] nodes, string kind, string name, bool deep, node[] out) returns void\n    for n in nodes do\n        if n.kind == kind and n.name == name do\n            out.push(n)\n        end\n        if deep and (n.kind == \"section\" or n.kind == \"document\") do\n            collect(n.children, kind, name, true, out)\n        end\n    end\nend\n\nprivate function remove_from(node parent, string kind, string name, bool deep) returns bool\n    for i, n in parent.children do\n        if n.kind == kind and n.name == name do\n            node[] kept = []\n            for j, other in parent.children do\n                if j != i do\n                    kept.push(other)\n                end\n            end\n            parent.children = kept\n            return true\n        end\n    end\n    if deep do\n        for n in parent.children do\n            if (n.kind == \"section\" or n.kind == \"document\") and remove_from(n, kind, name, true) do\n                return true\n            end\n        end\n    end\n    return false\nend\n\nprivate function flatten(node n, string prefix, map<string, string> out) returns void\n    for child in n.children do\n        if child.kind == \"entry\" do\n            out[prefix + child.name] = child.value\n        else if child.kind == \"section\" do\n            flatten(child, prefix + child.name + \".\", out)\n        else if child.kind == \"document\" do\n            flatten(child, prefix, out)\n        end\n    end\nend\n\nprivate function split_list(string value) returns string[]\n    var v = value.trim()\n    if v.starts_with(\"[\") and v.ends_with(\"]\") do\n        v = v.slice(1, v.length - 1)\n    end\n    string[] out = []\n    if v.trim() == \"\" do\n        return out\n    end\n    # split on commas outside quotes\n    string item = \"\"\n    bool quoted = false\n    bool escaped = false\n    for c in v do\n        if escaped do\n            escaped = false\n        else if quoted and c == '\\\\' do\n            escaped = true\n        else if c == '\"' do\n            quoted = not quoted\n        else if c == ',' and not quoted do\n            out.push(unquote(item))\n            item = \"\"\n            continue\n        end\n        item += string(c)\n    end\n    out.push(unquote(item))\n    return out\nend\n\n# A value is written as is, or in double quotes when it has surrounding spaces, quotes, or\n# line breaks: `> greeting = \"  hi\\n\"`.\nfunction quote(string value) returns string\n    bool plain = value == value.trim() and value != \"\" and not value.starts_with(\"\\\"\") and\n        not value.contains(\"\\n\") and not value.contains(\"\\r\")\n    if plain do\n        return value\n    end\n    var escaped = value.replace(\"\\\\\", \"\\\\\\\\\").replace(\"\\\"\", \"\\\\\\\"\").replace(\"\\n\", \"\\\\n\")\n    escaped = escaped.replace(\"\\r\", \"\\\\r\").replace(\"\\t\", \"\\\\t\")\n    return \"\\\"\" + escaped + \"\\\"\"\nend\n\n# The value an entry's text stands for: quoted values have their escapes read.\nfunction unquote(string text) returns string\n    var t = text.trim()\n    if t.length < 2 or not t.starts_with(\"\\\"\") or not t.ends_with(\"\\\"\") do\n        return t\n    end\n    var chars = t.slice(1, t.length - 1).chars()\n    string out = \"\"\n    int i = 0\n    while i < chars.length do\n        var c = chars[i]\n        if c == '\\\\' and i + 1 < chars.length do\n            i += 1\n            var e = chars[i]\n            if e == 'n' do\n                out += \"\\n\"\n            else if e == 't' do\n                out += \"\\t\"\n            else if e == 'r' do\n                out += \"\\r\"\n            else do\n                out += string(e)\n            end\n        else do\n            out += string(c)\n        end\n        i += 1\n    end\n    return out\nend\n\nprivate function entry_line(string key, string value) returns string\n    return \"> {key} = {quote(value)}\\n\"\nend\n\n# The heading level and text of a line (`## Name`), or level 0.\nprivate function heading_of(string line) returns string[]\n    var t = line.trim_start()\n    if line.length - t.length > 3 or not t.starts_with(\"#\") do\n        return [\"0\", \"\"]\n    end\n    int level = 0\n    while level < t.length and t[level] == '#' do\n        level += 1\n    end\n    if level > 6 or (level < t.length and t[level] != ' ' and t[level] != '\\t') do\n        return [\"0\", \"\"]\n    end\n    var name = t.slice(level).trim()\n    # an optional closing sequence: `## Name ##`\n    var stripped = name\n    while stripped.ends_with(\"#\") do\n        stripped = stripped.slice(0, stripped.length - 1)\n    end\n    if stripped == \"\" or stripped.ends_with(\" \") or stripped.ends_with(\"\\t\") do\n        name = stripped.trim()\n    end\n    return [string(level), name]\nend\n\n# The key and value of an entry line (`> key = value`), or an empty key.\nprivate function entry_of(string line) returns string[]\n    var t = line.trim_start()\n    if line.length - t.length > 3 or not t.starts_with(\">\") do\n        return [\"\", \"\"]\n    end\n    var body = t.slice(1)\n    var eq = body.find(\"=\")\n    if eq < 0 do\n        return [\"\", \"\"]\n    end\n    var key = body.slice(0, eq).trim()\n    if key == \"\" do\n        return [\"\", \"\"]\n    end\n    return [key, unquote(body.slice(eq + 1))]\nend\n\n# The fence a line opens or closes (``` or ~~~, three or more), or \"\".\nprivate function fence_of(string line) returns string\n    var t = line.trim_start()\n    if line.length - t.length > 3 do\n        return \"\"\n    end\n    for mark in [\"`\", \"~\"] do\n        if t.starts_with(mark.repeat(3)) do\n            int n = 0\n            while n < t.length and string(t[n]) == mark do\n                n += 1\n            end\n            return mark.repeat(n)\n        end\n    end\n    return \"\"\nend\n\nprivate function split_lines(string text) returns string[]\n    # lines with their line breaks, so the source joins back exactly\n    string[] out = []\n    string current = \"\"\n    for c in text do\n        current += string(c)\n        if c == '\\n' do\n            out.push(current)\n            current = \"\"\n        end\n    end\n    if current != \"\" do\n        out.push(current)\n    end\n    return out\nend\n\n# Reads .cw text.\nfunction parse(string text) returns node\n    var doc = node(\"document\")\n    node[] stack = [doc]\n    string block = \"\"\n    string fence = \"\"\n    var body = text\n    if body.starts_with(\"\\u{FEFF}\") do\n        # kept as the document's own raw text, so it is written back\n        doc.raw = \"\\u{FEFF}\"\n        body = body.slice(1)\n    end\n    for line in split_lines(body) do\n        var bare = line.replace(\"\\r\", \"\").replace(\"\\n\", \"\")\n        if fence != \"\" do\n            block += line\n            var f = fence_of(bare)\n            if f != \"\" and f.starts_with(fence) and bare.trim() == f do\n                fence = \"\"\n            end\n            continue\n        end\n        var f = fence_of(bare)\n        if f != \"\" do\n            fence = f\n            block += line\n            continue\n        end\n        var h = heading_of(bare)\n        var e = entry_of(bare)\n        if h[0] == \"0\" and e[0] == \"\" do\n            block += line\n            continue\n        end\n        var top = stack[stack.length - 1]\n        if block != \"\" do\n            top.children.push(node(\"text\", \"\", \"\", 0, block))\n            block = \"\"\n        end\n        if h[0] != \"0\" do\n            var level = int(h[0])\n            while stack.length > 1 and stack[stack.length - 1].level >= level do\n                stack.pop()\n            end\n            var section = node(\"section\", h[1], \"\", level, line)\n            stack[stack.length - 1].children.push(section)\n            stack.push(section)\n        else do\n            top.children.push(node(\"entry\", e[0], e[1], 0, line))\n        end\n    end\n    if block != \"\" do\n        stack[stack.length - 1].children.push(node(\"text\", \"\", \"\", 0, block))\n    end\n    return doc\nend\n\n# Reads a .cw file.\nfunction confile(string path) returns node\n    var doc = parse(fs.read(path))\n    doc.file = path\n    return doc\nend\n\nprivate function markup_source(element e, int depth) returns string\n    if e.tag == \"cw-heading\" do\n        var out = \"#\".repeat(min_level(depth + 1)) + \" \" + (e.get_attribute(\"name\") otherwise \"\") + \"\\n\\n\"\n        for child in e.children do\n            out += markup_source(child, depth + 1)\n        end\n        return out\n    end\n    if e.tag == \"cw-rawstr\" do\n        return e.text_content.trim() + \"\\n\\n\"\n    end\n    if e.tag == \"cw-conf\" do\n        return entry_line(e.get_attribute(\"key\") otherwise \"\", e.get_attribute(\"value\") otherwise \"\") + \"\\n\"\n    end\n    string out = \"\"\n    for child in e.children do\n        out += markup_source(child, depth)\n    end\n    return out\nend\n\n# The .cw text of <cogwheel.cw> markup.\nfunction render(element e) returns string\n    return markup_source(e, 0).trim_end() + \"\\n\"\nend\n\n# A document from <cogwheel.cw> markup.\nfunction from_markup(element e) returns node\n    return parse(render(e))\nend\n",
+  random: "# Pseudo-random numbers, choices, shuffles, and samples.\n# Built on the math module's per-thread generator, so random.seed and math.seed set the same\n# sequence. Not for secrets: use crypto.random_bytes, crypto.token, or crypto.random_int.\nimport math\n\n# Makes the sequence repeatable from `n`.\nfunction seed(int n)\n    math.seed(n)\nend\n\n# A double in [0, 1).\nfunction random returns double\n    return math.random()\nend\n\n# An integer in the inclusive range [low, high].\nfunction integer(int low, int high) returns int\n    if low > high do\n        throw ValueError(\"random.integer requires low <= high\")\n    end\n    return math.random_int(low, high)\nend\n\n# An integer in [0, n), for picking an index.\nfunction below(int n) returns int\n    if n <= 0 do\n        throw ValueError(\"random.below requires a positive bound\")\n    end\n    return math.random_int(0, n - 1)\nend\n\n# A double in [low, high).\nfunction uniform(double low, double high) returns double\n    if low > high do\n        throw ValueError(\"random.uniform requires low <= high\")\n    end\n    return low + (high - low) * math.random()\nend\n\n# true with probability p (0 to 1).\nfunction chance(double p = 0.5) returns bool\n    if p < 0.0 or p > 1.0 do\n        throw ValueError(\"random.chance requires a probability from 0 to 1\")\n    end\n    return math.random() < p\nend\n\n# A normally distributed double (Box-Muller).\nfunction normal(double mean = 0.0, double stddev = 1.0) returns double\n    if stddev < 0.0 do\n        throw ValueError(\"random.normal requires stddev >= 0\")\n    end\n    var u = 1.0 - math.random()\n    var v = math.random()\n    return mean + stddev * math.sqrt(-2.0 * math.log(u)) * math.cos(2.0 * math.PI * v)\nend\n\n# One item, uniformly.\nfunction choice<T>(T[] items) returns T\n    if items.length == 0 do\n        throw IndexError(\"random.choice of an empty array\")\n    end\n    return items[math.random_int(0, items.length - 1)]\nend\n\n# One item, with probability proportional to its weight.\nfunction weighted<T>(T[] items, double[] weights) returns T\n    if items.length == 0 or items.length != weights.length do\n        throw ValueError(\"random.weighted needs one weight per item and at least one item\")\n    end\n    var total = 0.0\n    for w in weights do\n        if w < 0.0 or not math.is_finite(w) do\n            throw ValueError(\"random.weighted requires finite, non-negative weights\")\n        end\n        total += w\n    end\n    if total <= 0.0 do\n        throw ValueError(\"random.weighted requires a positive total weight\")\n    end\n    var target = math.random() * total\n    var last = 0\n    for i, w in weights do\n        if w > 0.0 do\n            last = i\n            if target < w do\n                return items[i]\n            end\n            target -= w\n        end\n    end\n    return items[last]\nend\n\n# Shuffles the array in place (Fisher-Yates).\nfunction shuffle<T>(T[] items)\n    var i = items.length - 1\n    while i > 0 do\n        var j = math.random_int(0, i)\n        var held = items[i]\n        items[i] = items[j]\n        items[j] = held\n        i -= 1\n    end\nend\n\n# A shuffled copy; the array is unchanged.\nfunction shuffled<T>(T[] items) returns T[]\n    var out = items.copy()\n    shuffle(out)\n    return out\nend\n\n# `count` items from distinct positions, in random order.\nfunction sample<T>(T[] items, int count) returns T[]\n    if count < 0 or count > items.length do\n        throw ValueError(\"random.sample count must be from 0 to the array length\")\n    end\n    var pool = items.copy()\n    T[] out = []\n    for i in 0..<count do\n        var j = math.random_int(i, pool.length - 1)\n        var held = pool[i]\n        pool[i] = pool[j]\n        pool[j] = held\n        out.push(pool[i])\n    end\n    return out\nend\n\n# A generator with its own state, for simulations that must replay exactly: give each one a\n# seed and nothing else (including the module's functions above) moves its sequence. Two\n# generators made from the same seed produce the same numbers on every Flywheel flavor.\n# Its state is plain fields, so `deep_copy` of a game state saves the generator with it and\n# restoring the copy replays the same numbers.\n#\n#     var rng = random.generator(42)\n#     var damage = rng.integer(8, 12)\n#\n# The algorithm is MRG32k3a (L'Ecuyer, 1999): period about 2^191, and every step is integer\n# arithmetic whose products stay below 2^53.\nclass generator\n    int s10 = 0\n    int s11 = 0\n    int s12 = 0\n    int s20 = 0\n    int s21 = 0\n    int s22 = 0\n\n    constructor(int seed = 0)\n        this.reseed(seed)\n    end\n\n    # Restarts the sequence from `seed`, as if the generator were new.\n    function reseed(int seed)\n        var h = seed % 2147483647\n        if h < 0 do\n            h += 2147483647\n        end\n        if h == 0 do\n            h = 20170921\n        end\n        int[] states = []\n        for i in 0..<6 do\n            h = h * 48271 % 2147483647\n            states.push(h)\n        end\n        this.s10 = states[0]\n        this.s11 = states[1]\n        this.s12 = states[2]\n        this.s20 = states[3]\n        this.s21 = states[4]\n        this.s22 = states[5]\n        for i in 0..<8 do\n            this.step()\n        end\n    end\n\n    # The next raw value, an integer in [1, 4294967087].\n    function step() returns int\n        var p1 = (1403580 * this.s11 - 810728 * this.s10) % 4294967087\n        if p1 < 0 do\n            p1 += 4294967087\n        end\n        this.s10 = this.s11\n        this.s11 = this.s12\n        this.s12 = p1\n        var p2 = (527612 * this.s22 - 1370589 * this.s20) % 4294944443\n        if p2 < 0 do\n            p2 += 4294944443\n        end\n        this.s20 = this.s21\n        this.s21 = this.s22\n        this.s22 = p2\n        if p1 > p2 do\n            return p1 - p2\n        end\n        return p1 - p2 + 4294967087\n    end\n\n    # A double in [0, 1).\n    function random() returns double\n        return double(this.step() - 1) / 4294967087.0\n    end\n\n    # An integer in the inclusive range [low, high].\n    function integer(int low, int high) returns int\n        if low > high do\n            throw ValueError(\"generator.integer requires low <= high\")\n        end\n        var span = high - low + 1\n        if span > 0 and span <= 4294967087 do\n            return low + int(math.floor(double(this.step() - 1) / 4294967087.0 * double(span)))\n        end\n        # A wider range: 53 random bits from two steps.\n        var bits = math.floor(this.random() * 4294967296.0) * 2097152.0 + math.floor(this.random() * 2097152.0)\n        return low + int(math.floor(bits / 9007199254740992.0 * (double(high) - double(low) + 1.0)))\n    end\n\n    # An integer in [0, n), for picking an index.\n    function below(int n) returns int\n        if n <= 0 do\n            throw ValueError(\"generator.below requires a positive bound\")\n        end\n        return this.integer(0, n - 1)\n    end\n\n    # A double in [low, high).\n    function uniform(double low, double high) returns double\n        if low > high do\n            throw ValueError(\"generator.uniform requires low <= high\")\n        end\n        return low + (high - low) * this.random()\n    end\n\n    # true with probability p (0 to 1).\n    function chance(double p = 0.5) returns bool\n        if p < 0.0 or p > 1.0 do\n            throw ValueError(\"generator.chance requires a probability from 0 to 1\")\n        end\n        return this.random() < p\n    end\n\n    # A normally distributed double (Box-Muller).\n    function normal(double mean = 0.0, double stddev = 1.0) returns double\n        if stddev < 0.0 do\n            throw ValueError(\"generator.normal requires stddev >= 0\")\n        end\n        var u = 1.0 - this.random()\n        var v = this.random()\n        return mean + stddev * math.sqrt(-2.0 * math.log(u)) * math.cos(2.0 * math.PI * v)\n    end\n\n    # One item, uniformly.\n    function choice<T>(T[] items) returns T\n        if items.length == 0 do\n            throw IndexError(\"generator.choice of an empty array\")\n        end\n        return items[this.below(items.length)]\n    end\n\n    # One item, with probability proportional to its weight.\n    function weighted<T>(T[] items, double[] weights) returns T\n        if items.length == 0 or items.length != weights.length do\n            throw ValueError(\"generator.weighted needs one weight per item and at least one item\")\n        end\n        var total = 0.0\n        for w in weights do\n            if w < 0.0 or not math.is_finite(w) do\n                throw ValueError(\"generator.weighted requires finite, non-negative weights\")\n            end\n            total += w\n        end\n        if total <= 0.0 do\n            throw ValueError(\"generator.weighted requires a positive total weight\")\n        end\n        var target = this.random() * total\n        var last = 0\n        for i, w in weights do\n            if w > 0.0 do\n                last = i\n                if target < w do\n                    return items[i]\n                end\n                target -= w\n            end\n        end\n        return items[last]\n    end\n\n    # Shuffles the array in place (Fisher-Yates).\n    function shuffle<T>(T[] items)\n        var i = items.length - 1\n        while i > 0 do\n            var j = this.integer(0, i)\n            var held = items[i]\n            items[i] = items[j]\n            items[j] = held\n            i -= 1\n        end\n    end\n\n    # A shuffled copy; the array is unchanged.\n    function shuffled<T>(T[] items) returns T[]\n        var out = items.copy()\n        this.shuffle(out)\n        return out\n    end\n\n    # `count` items from distinct positions, in random order.\n    function sample<T>(T[] items, int count) returns T[]\n        if count < 0 or count > items.length do\n            throw ValueError(\"generator.sample count must be from 0 to the array length\")\n        end\n        var pool = items.copy()\n        T[] out = []\n        for i in 0..<count do\n            var j = this.integer(i, pool.length - 1)\n            var held = pool[i]\n            pool[i] = pool[j]\n            pool[j] = held\n            out.push(pool[i])\n        end\n        return out\n    end\n\n    # A second generator at the same point in the sequence; the two then move independently.\n    function copy() returns generator\n        var other = generator(0)\n        other.s10 = this.s10\n        other.s11 = this.s11\n        other.s12 = this.s12\n        other.s20 = this.s20\n        other.s21 = this.s21\n        other.s22 = this.s22\n        return other\n    end\nend\n",
+  _prelude: "# The built-in vector2, vector3, vector4, and slice types. Every program sees these names without\n# an import, unless it declares or imports something with the same name itself.\n#\n#     var spawn = vector3(1, 2.5, 3)            # or vector3(x=1, y=2.5, z=3), <vector3 x=1 y=2.5 z=3>,\n#                                               # or <vector3 1 2.5 3>\n#     spawn .= up()                             # spawn = spawn.up(): vector3(1, 3, 3)\n#     print \"hello\"[1:4], [1, 2, 3, 4][::-1]    # ell [4, 3, 2, 1]\n#     for p in <vector2 x=0 y=0>..<vector2 x=2 y=1> run print p\n#\n# Vector components are doubles: positions, directions, grid cells, and steps alike. y points up\n# (north), x right (east), z forward, and w ana. Methods return a new vector; `v .= right(2)`\n# moves v itself.\nimport math\n\n# Marks a slice end left out in a subscript (`xs[2:]`); see slice.positions.\nprivate const int OPEN = -9223372036854775807 - 1\nprivate const double EPSILON = 0.000000001\nprivate const double DEGREES = math.PI / 180\n\nprivate function sign_of(double n) returns double\n    if n > 0 do\n        return 1\n    end\n    return -1 if n < 0 else 0\nend\nprivate function absolute(double n) returns double\n    return -n if n < 0 else n\nend\n\n# The points from `a` to `b`, both included, one unit step at a time (a last, shorter step when\n# the distance left is a fraction): each step moves along the axis with the most distance left,\n# the later axis first on a tie (w, z, y, then x).\nprivate function steps(double[] a, double[] b) returns double[][]\n    double[][] out = [a.copy()]\n    var at = a.copy()\n    while true do\n        int axis = -1\n        double most = 0\n        for i in 0..<at.length do\n            var left = absolute(b[i] - at[i])\n            if left > 0 and left >= most do\n                most = left\n                axis = i\n            end\n        end\n        if axis < 0 do\n            return out\n        end\n        var gap = b[axis] - at[axis]\n        at[axis] = b[axis] if absolute(gap) <= 1 else at[axis] + sign_of(gap)\n        out.push(at.copy())\n    end\n    return out\nend\n\n# A component as printed: adding 0.0 turns -0 (from `-v` or `turned_left()`) into 0.\nprivate function shown(double n) returns string\n    return \"{n + 0.0}\"\nend\n\nprivate function axis_value(string kind, double[] values, int i) returns double\n    if i < 0 or i >= values.length do\n        throw IndexError(\"{kind} index {i} is out of range 0..<{values.length}\")\n    end\n    return values[i]\nend\n\n# A position or direction in 2D, in doubles: <vector2 x=1 y=2>.\nstruct vector2\n    double x = 0\n    double y = 0\n\n    function up(double n = 1) returns vector2\n        return vector2(this.x, this.y + n)\n    end\n    function down(double n = 1) returns vector2\n        return vector2(this.x, this.y - n)\n    end\n    function left(double n = 1) returns vector2\n        return vector2(this.x - n, this.y)\n    end\n    function right(double n = 1) returns vector2\n        return vector2(this.x + n, this.y)\n    end\n    function north(double n = 1) returns vector2\n        return this.up(n)\n    end\n    function south(double n = 1) returns vector2\n        return this.down(n)\n    end\n    function west(double n = 1) returns vector2\n        return this.left(n)\n    end\n    function east(double n = 1) returns vector2\n        return this.right(n)\n    end\n    function movex(double n = 1) returns vector2\n        return vector2(this.x + n, this.y)\n    end\n    function movey(double n = 1) returns vector2\n        return vector2(this.x, this.y + n)\n    end\n\n    function operator +(vector2 other) returns vector2\n        return vector2(this.x + other.x, this.y + other.y)\n    end\n    function operator -(vector2 other) returns vector2\n        return vector2(this.x - other.x, this.y - other.y)\n    end\n    function operator -() returns vector2\n        return vector2(-this.x, -this.y)\n    end\n    function operator *(double k) returns vector2\n        return vector2(this.x * k, this.y * k)\n    end\n    function operator //(double k) returns vector2\n        return vector2(this.x // k, this.y // k)\n    end\n    function operator /(double k) returns vector2\n        return vector2(this.x / k, this.y / k)\n    end\n    function operator [](int i) returns double\n        return axis_value(\"vector2\", this.to_array(), i)\n    end\n    # Every cell from this vector to `to`, both included: <vector2 x=0 y=0>..<vector2 x=1 y=1> is\n    # (<vector2 x=0 y=0>, <vector2 x=0 y=1>, <vector2 x=1 y=1>).\n    function operator ..(vector2 to) returns tuple<vector2>\n        vector2[] out = []\n        for p in steps(this.to_array(), to.to_array()) do\n            out.push(vector2(p[0], p[1]))\n        end\n        return tuple<vector2>(out)\n    end\n\n    # Each component multiplied by the other's.\n    function scaled(vector2 other) returns vector2\n        return vector2(this.x * other.x, this.y * other.y)\n    end\n    function dot(vector2 other) returns double\n        return this.x * other.x + this.y * other.y\n    end\n    function length() returns double\n        return math.sqrt(this.dot(this))\n    end\n    function length_squared() returns double\n        return this.dot(this)\n    end\n    function distance(vector2 other) returns double\n        return (other - this).length()\n    end\n    # Steps between the two along the grid (taxicab distance).\n    function manhattan(vector2 other) returns double\n        return absolute(other.x - this.x) + absolute(other.y - this.y)\n    end\n    # The largest difference on any axis: king moves on a chessboard.\n    function chebyshev(vector2 other) returns double\n        return math.max(absolute(other.x - this.x), absolute(other.y - this.y))\n    end\n    function abs() returns vector2\n        return vector2(absolute(this.x), absolute(this.y))\n    end\n    # -1, 0, or 1 on each axis: the direction of each step toward this vector.\n    function sign() returns vector2\n        return vector2(sign_of(this.x), sign_of(this.y))\n    end\n    function min(vector2 other) returns vector2\n        return vector2(math.min(this.x, other.x), math.min(this.y, other.y))\n    end\n    function max(vector2 other) returns vector2\n        return vector2(math.max(this.x, other.x), math.max(this.y, other.y))\n    end\n    function clamp(vector2 low, vector2 high) returns vector2\n        return this.max(low).min(high)\n    end\n    # The same direction with length 1 (a zero vector stays zero).\n    function normalized() returns vector2\n        var size = this.length()\n        if size < EPSILON do\n            return vector2()\n        end\n        return this / size\n    end\n    # The point a fraction `t` of the way to `to` (0 is this, 1 is `to`).\n    function lerp(vector2 to, double t) returns vector2\n        return this + (to - this) * t\n    end\n    # At most `step` closer to `to`.\n    function toward(vector2 to, double step) returns vector2\n        var delta = to - this\n        var gap = delta.length()\n        if gap <= step or gap < EPSILON do\n            return to\n        end\n        return this + delta * (step / gap)\n    end\n    # The vector cut down to at most `limit` long.\n    function limited(double limit) returns vector2\n        var size = this.length()\n        if size <= limit or size < EPSILON do\n            return this\n        end\n        return this * (limit / size)\n    end\n    # Bounced off a surface with this unit normal.\n    function reflected(vector2 normal) returns vector2\n        return this - normal * (2 * this.dot(normal))\n    end\n    # The angle between the two directions, in degrees (0 to 180).\n    function angle_to(vector2 other) returns double\n        var sizes = this.length() * other.length()\n        if sizes < EPSILON do\n            return 0\n        end\n        return math.acos(math.clamp(this.dot(other) / sizes, -1.0, 1.0)) / DEGREES\n    end\n    # The z of the 3D cross product: positive when `other` is counterclockwise from this (y up).\n    function cross(vector2 other) returns double\n        return this.x * other.y - this.y * other.x\n    end\n    # The direction in degrees, counterclockwise from +x with y up (clockwise when y points down).\n    function angle() returns double\n        return math.atan2(this.y, this.x) / DEGREES\n    end\n    # Turned by `degrees` around the origin, counterclockwise with y up (clockwise when y points\n    # down), as angle() counts.\n    function rotated(double degrees) returns vector2\n        var a = degrees * DEGREES\n        var c = math.cos(a)\n        var s = math.sin(a)\n        return vector2(this.x * c - this.y * s, this.x * s + this.y * c)\n    end\n    # The unit vector at an angle in degrees: from_angle(v.angle()) points the way v does.\n    static function from_angle(double degrees) returns vector2\n        var a = degrees * DEGREES\n        return vector2(math.cos(a), math.sin(a))\n    end\n    # The cells one step away along each axis: right, left, up, down.\n    function neighbors() returns vector2[]\n        return [this.right(), this.left(), this.up(), this.down()]\n    end\n    # A quarter turn counterclockwise (y up), around the origin.\n    function turned_left() returns vector2\n        return vector2(-this.y, this.x)\n    end\n    function turned_right() returns vector2\n        return vector2(this.y, -this.x)\n    end\n    function extend(double z = 0) returns vector3\n        return vector3(this.x, this.y, z)\n    end\n    function to_array() returns double[]\n        return [this.x, this.y]\n    end\n    function to_string() returns string\n        return \"<vector2 x={shown(this.x)} y={shown(this.y)}>\"\n    end\nend\n\n# A position or direction in 3D, in doubles: <vector3 x=1 y=2 z=3>. y is up, z forward.\nstruct vector3\n    double x = 0\n    double y = 0\n    double z = 0\n\n    function up(double n = 1) returns vector3\n        return vector3(this.x, this.y + n, this.z)\n    end\n    function down(double n = 1) returns vector3\n        return vector3(this.x, this.y - n, this.z)\n    end\n    function left(double n = 1) returns vector3\n        return vector3(this.x - n, this.y, this.z)\n    end\n    function right(double n = 1) returns vector3\n        return vector3(this.x + n, this.y, this.z)\n    end\n    function north(double n = 1) returns vector3\n        return this.up(n)\n    end\n    function south(double n = 1) returns vector3\n        return this.down(n)\n    end\n    function west(double n = 1) returns vector3\n        return this.left(n)\n    end\n    function east(double n = 1) returns vector3\n        return this.right(n)\n    end\n    function forward(double n = 1) returns vector3\n        return vector3(this.x, this.y, this.z + n)\n    end\n    function backward(double n = 1) returns vector3\n        return vector3(this.x, this.y, this.z - n)\n    end\n    function movex(double n = 1) returns vector3\n        return vector3(this.x + n, this.y, this.z)\n    end\n    function movey(double n = 1) returns vector3\n        return vector3(this.x, this.y + n, this.z)\n    end\n    function movez(double n = 1) returns vector3\n        return vector3(this.x, this.y, this.z + n)\n    end\n\n    function operator +(vector3 other) returns vector3\n        return vector3(this.x + other.x, this.y + other.y, this.z + other.z)\n    end\n    function operator -(vector3 other) returns vector3\n        return vector3(this.x - other.x, this.y - other.y, this.z - other.z)\n    end\n    function operator -() returns vector3\n        return vector3(-this.x, -this.y, -this.z)\n    end\n    function operator *(double k) returns vector3\n        return vector3(this.x * k, this.y * k, this.z * k)\n    end\n    function operator //(double k) returns vector3\n        return vector3(this.x // k, this.y // k, this.z // k)\n    end\n    function operator /(double k) returns vector3\n        return vector3(this.x / k, this.y / k, this.z / k)\n    end\n    function operator [](int i) returns double\n        return axis_value(\"vector3\", this.to_array(), i)\n    end\n    # Every cell from this vector to `to`, both included, one unit step at a time.\n    function operator ..(vector3 to) returns tuple<vector3>\n        vector3[] out = []\n        for p in steps(this.to_array(), to.to_array()) do\n            out.push(vector3(p[0], p[1], p[2]))\n        end\n        return tuple<vector3>(out)\n    end\n\n    function scaled(vector3 other) returns vector3\n        return vector3(this.x * other.x, this.y * other.y, this.z * other.z)\n    end\n    function dot(vector3 other) returns double\n        return this.x * other.x + this.y * other.y + this.z * other.z\n    end\n    function cross(vector3 other) returns vector3\n        return vector3(this.y * other.z - this.z * other.y, this.z * other.x - this.x * other.z,\n                       this.x * other.y - this.y * other.x)\n    end\n    function length() returns double\n        return math.sqrt(this.dot(this))\n    end\n    function length_squared() returns double\n        return this.dot(this)\n    end\n    function distance(vector3 other) returns double\n        return (other - this).length()\n    end\n    function manhattan(vector3 other) returns double\n        return absolute(other.x - this.x) + absolute(other.y - this.y) + absolute(other.z - this.z)\n    end\n    function chebyshev(vector3 other) returns double\n        return math.max(absolute(other.x - this.x), absolute(other.y - this.y),\n                        absolute(other.z - this.z))\n    end\n    function abs() returns vector3\n        return vector3(absolute(this.x), absolute(this.y), absolute(this.z))\n    end\n    function sign() returns vector3\n        return vector3(sign_of(this.x), sign_of(this.y), sign_of(this.z))\n    end\n    function min(vector3 other) returns vector3\n        return vector3(math.min(this.x, other.x), math.min(this.y, other.y), math.min(this.z, other.z))\n    end\n    function max(vector3 other) returns vector3\n        return vector3(math.max(this.x, other.x), math.max(this.y, other.y), math.max(this.z, other.z))\n    end\n    function clamp(vector3 low, vector3 high) returns vector3\n        return this.max(low).min(high)\n    end\n    # The same direction with length 1 (a zero vector stays zero).\n    function normalized() returns vector3\n        var size = this.length()\n        if size < EPSILON do\n            return vector3()\n        end\n        return this / size\n    end\n    # The point a fraction `t` of the way to `to` (0 is this, 1 is `to`).\n    function lerp(vector3 to, double t) returns vector3\n        return this + (to - this) * t\n    end\n    # At most `step` closer to `to`.\n    function toward(vector3 to, double step) returns vector3\n        var delta = to - this\n        var gap = delta.length()\n        if gap <= step or gap < EPSILON do\n            return to\n        end\n        return this + delta * (step / gap)\n    end\n    # The vector cut down to at most `limit` long.\n    function limited(double limit) returns vector3\n        var size = this.length()\n        if size <= limit or size < EPSILON do\n            return this\n        end\n        return this * (limit / size)\n    end\n    # Bounced off a surface with this unit normal.\n    function reflected(vector3 normal) returns vector3\n        return this - normal * (2 * this.dot(normal))\n    end\n    # The angle between the two directions, in degrees (0 to 180).\n    function angle_to(vector3 other) returns double\n        var sizes = this.length() * other.length()\n        if sizes < EPSILON do\n            return 0\n        end\n        return math.acos(math.clamp(this.dot(other) / sizes, -1.0, 1.0)) / DEGREES\n    end\n    # The cells one step away along each axis: right, left, up, down, forward, backward.\n    function neighbors() returns vector3[]\n        return [this.right(), this.left(), this.up(), this.down(), this.forward(), this.backward()]\n    end\n    function xy() returns vector2\n        return vector2(this.x, this.y)\n    end\n    function extend(double w = 0) returns vector4\n        return vector4(this.x, this.y, this.z, w)\n    end\n    function to_array() returns double[]\n        return [this.x, this.y, this.z]\n    end\n    function to_string() returns string\n        return \"<vector3 x={shown(this.x)} y={shown(this.y)} z={shown(this.z)}>\"\n    end\nend\n\n# A position or direction in 4D, in doubles: <vector4 x=1 y=2 z=3 w=4>. w runs ana\n# (toward +w) and kata (toward -w).\nstruct vector4\n    double x = 0\n    double y = 0\n    double z = 0\n    double w = 0\n\n    function up(double n = 1) returns vector4\n        return vector4(this.x, this.y + n, this.z, this.w)\n    end\n    function down(double n = 1) returns vector4\n        return vector4(this.x, this.y - n, this.z, this.w)\n    end\n    function left(double n = 1) returns vector4\n        return vector4(this.x - n, this.y, this.z, this.w)\n    end\n    function right(double n = 1) returns vector4\n        return vector4(this.x + n, this.y, this.z, this.w)\n    end\n    function north(double n = 1) returns vector4\n        return this.up(n)\n    end\n    function south(double n = 1) returns vector4\n        return this.down(n)\n    end\n    function west(double n = 1) returns vector4\n        return this.left(n)\n    end\n    function east(double n = 1) returns vector4\n        return this.right(n)\n    end\n    function forward(double n = 1) returns vector4\n        return vector4(this.x, this.y, this.z + n, this.w)\n    end\n    function backward(double n = 1) returns vector4\n        return vector4(this.x, this.y, this.z - n, this.w)\n    end\n    function ana(double n = 1) returns vector4\n        return vector4(this.x, this.y, this.z, this.w + n)\n    end\n    function kata(double n = 1) returns vector4\n        return vector4(this.x, this.y, this.z, this.w - n)\n    end\n    function movex(double n = 1) returns vector4\n        return vector4(this.x + n, this.y, this.z, this.w)\n    end\n    function movey(double n = 1) returns vector4\n        return vector4(this.x, this.y + n, this.z, this.w)\n    end\n    function movez(double n = 1) returns vector4\n        return vector4(this.x, this.y, this.z + n, this.w)\n    end\n    function movew(double n = 1) returns vector4\n        return vector4(this.x, this.y, this.z, this.w + n)\n    end\n\n    function operator +(vector4 other) returns vector4\n        return vector4(this.x + other.x, this.y + other.y, this.z + other.z, this.w + other.w)\n    end\n    function operator -(vector4 other) returns vector4\n        return vector4(this.x - other.x, this.y - other.y, this.z - other.z, this.w - other.w)\n    end\n    function operator -() returns vector4\n        return vector4(-this.x, -this.y, -this.z, -this.w)\n    end\n    function operator *(double k) returns vector4\n        return vector4(this.x * k, this.y * k, this.z * k, this.w * k)\n    end\n    function operator //(double k) returns vector4\n        return vector4(this.x // k, this.y // k, this.z // k, this.w // k)\n    end\n    function operator /(double k) returns vector4\n        return vector4(this.x / k, this.y / k, this.z / k, this.w / k)\n    end\n    function operator [](int i) returns double\n        return axis_value(\"vector4\", this.to_array(), i)\n    end\n    # Every cell from this vector to `to`, both included, one unit step at a time.\n    function operator ..(vector4 to) returns tuple<vector4>\n        vector4[] out = []\n        for p in steps(this.to_array(), to.to_array()) do\n            out.push(vector4(p[0], p[1], p[2], p[3]))\n        end\n        return tuple<vector4>(out)\n    end\n\n    function scaled(vector4 other) returns vector4\n        return vector4(this.x * other.x, this.y * other.y, this.z * other.z, this.w * other.w)\n    end\n    function dot(vector4 other) returns double\n        return this.x * other.x + this.y * other.y + this.z * other.z + this.w * other.w\n    end\n    function length() returns double\n        return math.sqrt(this.dot(this))\n    end\n    function length_squared() returns double\n        return this.dot(this)\n    end\n    function distance(vector4 other) returns double\n        return (other - this).length()\n    end\n    function manhattan(vector4 other) returns double\n        return absolute(other.x - this.x) + absolute(other.y - this.y) + absolute(other.z - this.z) +\n               absolute(other.w - this.w)\n    end\n    function chebyshev(vector4 other) returns double\n        return math.max(absolute(other.x - this.x), absolute(other.y - this.y),\n                        absolute(other.z - this.z), absolute(other.w - this.w))\n    end\n    function abs() returns vector4\n        return vector4(absolute(this.x), absolute(this.y), absolute(this.z), absolute(this.w))\n    end\n    function sign() returns vector4\n        return vector4(sign_of(this.x), sign_of(this.y), sign_of(this.z), sign_of(this.w))\n    end\n    function min(vector4 other) returns vector4\n        return vector4(math.min(this.x, other.x), math.min(this.y, other.y), math.min(this.z, other.z),\n                       math.min(this.w, other.w))\n    end\n    function max(vector4 other) returns vector4\n        return vector4(math.max(this.x, other.x), math.max(this.y, other.y), math.max(this.z, other.z),\n                       math.max(this.w, other.w))\n    end\n    function clamp(vector4 low, vector4 high) returns vector4\n        return this.max(low).min(high)\n    end\n    # The same direction with length 1 (a zero vector stays zero).\n    function normalized() returns vector4\n        var size = this.length()\n        if size < EPSILON do\n            return vector4()\n        end\n        return this / size\n    end\n    # The point a fraction `t` of the way to `to` (0 is this, 1 is `to`).\n    function lerp(vector4 to, double t) returns vector4\n        return this + (to - this) * t\n    end\n    # x, y, z divided by w: the point a projection matrix's output stands for.\n    function projected() returns vector3\n        if absolute(this.w) < EPSILON do\n            return this.xyz()\n        end\n        return vector3(this.x / this.w, this.y / this.w, this.z / this.w)\n    end\n    # The cells one step away along each axis: right, left, up, down, forward, backward, ana, kata.\n    function neighbors() returns vector4[]\n        return [this.right(), this.left(), this.up(), this.down(), this.forward(), this.backward(),\n                this.ana(), this.kata()]\n    end\n    function xy() returns vector2\n        return vector2(this.x, this.y)\n    end\n    function xyz() returns vector3\n        return vector3(this.x, this.y, this.z)\n    end\n    function to_array() returns double[]\n        return [this.x, this.y, this.z, this.w]\n    end\n    function to_string() returns string\n        return \"<vector4 x={shown(this.x)} y={shown(this.y)} z={shown(this.z)} w={shown(this.w)}>\"\n    end\nend\n\n# Walks a slice's numbers for `for i in a:b`.\nprivate class SliceSteps\n    int at\n    int stop\n    int step\n    function next() returns int?\n        if (this.step > 0 and this.at >= this.stop) or (this.step < 0 and this.at <= this.stop) do\n            return null\n        end\n        var value = this.at\n        this.at += this.step\n        return value\n    end\nend\n\n# The numbers from start up to (not including) stop, step apart: `1:5` is 1, 2, 3, 4, and\n# `10:0:-3` is 10, 7, 4, 1. In a subscript it picks part of a string or array: \"hello\"[1:3] is\n# \"el\", xs[:2] the first two items, xs[-2:] the last two, and xs[::-1] all of them reversed.\nstruct slice\n    int start = 0\n    int stop = 0\n    int step = 1\n\n    # `a:b:step`\n    function operator :(int step) returns slice\n        if step == 0 do\n            throw ValueError(\"a slice step cannot be 0\")\n        end\n        return slice(this.start, this.stop, step)\n    end\n    function iterator() returns SliceSteps\n        if this.start == OPEN or this.stop == OPEN do\n            throw ValueError(\"a slice with an end left out has no numbers of its own; use positions(length)\")\n        end\n        return SliceSteps(this.start, this.stop, this.step)\n    end\n    # How many numbers the slice holds.\n    function length() returns int\n        if this.step > 0 and this.stop > this.start do\n            return (this.stop - this.start + this.step - 1) // this.step\n        end\n        if this.step < 0 and this.stop < this.start do\n            return (this.start - this.stop - this.step - 1) // -this.step\n        end\n        return 0\n    end\n    function contains(int n) returns bool\n        if this.step > 0 do\n            return n >= this.start and n < this.stop and (n - this.start) % this.step == 0\n        end\n        return n <= this.start and n > this.stop and (this.start - n) % -this.step == 0\n    end\n    function to_array() returns int[]\n        int[] out = []\n        for i in this do\n            out.push(i)\n        end\n        return out\n    end\n    # The indices this slice picks from a sequence of `length` items, in order. Negative ends count\n    # from the end, ends past either side are clamped, and ends left out (`xs[:3]`, `xs[::-1]`)\n    # reach the start or the end, as in Python.\n    function positions(int length) returns int[]\n        if this.step == 0 do\n            throw ValueError(\"a slice step cannot be 0\")\n        end\n        var bounds = this.bounds(length)\n        int[] out = []\n        int i = bounds[0]\n        while (this.step > 0 and i < bounds[1]) or (this.step < 0 and i > bounds[1]) do\n            out.push(i)\n            i += this.step\n        end\n        return out\n    end\n    # [first, past]: the first index and the index past the last one, for a sequence of `length`.\n    function bounds(int length) returns int[]\n        var forward = this.step > 0\n        int low = 0 if forward else -1\n        int high = length if forward else length - 1\n        int first = this.start\n        if first == OPEN do\n            first = low if forward else high\n        else if first < 0 do\n            first = math.max(first + length, low)\n        else do\n            first = math.min(first, high)\n        end\n        int past = this.stop\n        if past == OPEN do\n            past = high if forward else low\n        else if past < 0 do\n            past = math.max(past + length, low)\n        else do\n            past = math.min(past, high)\n        end\n        return [first, past]\n    end\n    function to_string() returns string\n        var from = \"\" if this.start == OPEN else \"{this.start}\"\n        var to = \"\" if this.stop == OPEN else \"{this.stop}\"\n        return \"{from}:{to}\" if this.step == 1 else \"{from}:{to}:{this.step}\"\n    end\nend\n\n# xs[a:b:step] with parts left out; the compiler and interpreters call these for subscripts.\nfunction __slice_of(int start, int stop, int step, bool open_start, bool open_stop) returns slice\n    if step == 0 do\n        throw ValueError(\"a slice step cannot be 0\")\n    end\n    return slice(OPEN if open_start else start, OPEN if open_stop else stop, step)\nend\nfunction __slice_string(string text, slice part) returns string\n    if part.step == 1 do\n        var bounds = part.bounds(text.length)\n        return text.slice(bounds[0], math.max(bounds[0], bounds[1]))\n    end\n    var out = \"\"\n    for i in part.positions(text.length) do\n        out += text[i]\n    end\n    return out\nend\nfunction __slice_array<T>(T[] items, slice part) returns T[]\n    if part.step == 1 do\n        var bounds = part.bounds(items.length)\n        return items.slice(bounds[0], math.max(bounds[0], bounds[1]))\n    end\n    T[] out = []\n    for i in part.positions(items.length) do\n        out.push(items[i])\n    end\n    return out\nend\n\n# `a ** b` with integers: checked like every integer operation, so overflow raises NumericError.\nfunction __power_int(int base, int exponent) returns int\n    if exponent < 0 do\n        throw ValueError(\"an integer power needs an exponent of 0 or more; write double({base}) ** {exponent}\")\n    end\n    int result = 1\n    int factor = base\n    int left = exponent\n    while left > 0 do\n        if left % 2 == 1 do\n            result *= factor\n        end\n        left //= 2\n        if left > 0 do\n            factor *= factor\n        end\n    end\n    return result\nend\n",
+  vecmath: "# Matrices and quaternions for games and graphics, over the built-in vector3 and vector4.\n#\n#     import vecmath.*\n#     var p = <vector3 1 2 3> + <vector3 0 1 0> * 2\n#     var turn = quat.from_axis_angle(<vector3 0 1 0>, 90)\n#     var model = mat4.translation(p) * turn.to_matrix()\n#\n# Both types are structs: values are copied like numbers and cost nothing to create. Angles are\n# in degrees. Matrices are column-major (the layout OpenGL, Vulkan, and Metal shaders read) and\n# multiply column vectors: `a * b` applies b first, then a. y is up.\nimport math\n\nprivate const double EPSILON = 0.000000001\nprivate const double DEGREES = math.PI / 180\n\n# A 4x4 matrix in column-major order: m0..m3 is the first column, m12..m14 the translation.\n# `mat4()` is the identity.\nstruct mat4\n    double m0 = 1\n    double m1 = 0\n    double m2 = 0\n    double m3 = 0\n    double m4 = 0\n    double m5 = 1\n    double m6 = 0\n    double m7 = 0\n    double m8 = 0\n    double m9 = 0\n    double m10 = 1\n    double m11 = 0\n    double m12 = 0\n    double m13 = 0\n    double m14 = 0\n    double m15 = 1\n\n    # The element at a row and column (0 to 3).\n    function at(int row, int column) returns double\n        var i = column * 4 + row\n        return [this.m0, this.m1, this.m2, this.m3, this.m4, this.m5, this.m6, this.m7, this.m8,\n            this.m9, this.m10, this.m11, this.m12, this.m13, this.m14, this.m15][i]\n    end\n    function row(int r) returns vector4\n        return vector4(this.at(r, 0), this.at(r, 1), this.at(r, 2), this.at(r, 3))\n    end\n    function column(int c) returns vector4\n        return vector4(this.at(0, c), this.at(1, c), this.at(2, c), this.at(3, c))\n    end\n    # `a * b` applies b, then a.\n    function operator *(mat4 b) returns mat4\n        var a = this\n        return mat4(\n            a.m0 * b.m0 + a.m4 * b.m1 + a.m8 * b.m2 + a.m12 * b.m3,\n            a.m1 * b.m0 + a.m5 * b.m1 + a.m9 * b.m2 + a.m13 * b.m3,\n            a.m2 * b.m0 + a.m6 * b.m1 + a.m10 * b.m2 + a.m14 * b.m3,\n            a.m3 * b.m0 + a.m7 * b.m1 + a.m11 * b.m2 + a.m15 * b.m3,\n            a.m0 * b.m4 + a.m4 * b.m5 + a.m8 * b.m6 + a.m12 * b.m7,\n            a.m1 * b.m4 + a.m5 * b.m5 + a.m9 * b.m6 + a.m13 * b.m7,\n            a.m2 * b.m4 + a.m6 * b.m5 + a.m10 * b.m6 + a.m14 * b.m7,\n            a.m3 * b.m4 + a.m7 * b.m5 + a.m11 * b.m6 + a.m15 * b.m7,\n            a.m0 * b.m8 + a.m4 * b.m9 + a.m8 * b.m10 + a.m12 * b.m11,\n            a.m1 * b.m8 + a.m5 * b.m9 + a.m9 * b.m10 + a.m13 * b.m11,\n            a.m2 * b.m8 + a.m6 * b.m9 + a.m10 * b.m10 + a.m14 * b.m11,\n            a.m3 * b.m8 + a.m7 * b.m9 + a.m11 * b.m10 + a.m15 * b.m11,\n            a.m0 * b.m12 + a.m4 * b.m13 + a.m8 * b.m14 + a.m12 * b.m15,\n            a.m1 * b.m12 + a.m5 * b.m13 + a.m9 * b.m14 + a.m13 * b.m15,\n            a.m2 * b.m12 + a.m6 * b.m13 + a.m10 * b.m14 + a.m14 * b.m15,\n            a.m3 * b.m12 + a.m7 * b.m13 + a.m11 * b.m14 + a.m15 * b.m15)\n    end\n    function transform(vector4 v) returns vector4\n        return vector4(this.m0 * v.x + this.m4 * v.y + this.m8 * v.z + this.m12 * v.w,\n            this.m1 * v.x + this.m5 * v.y + this.m9 * v.z + this.m13 * v.w,\n            this.m2 * v.x + this.m6 * v.y + this.m10 * v.z + this.m14 * v.w,\n            this.m3 * v.x + this.m7 * v.y + this.m11 * v.z + this.m15 * v.w)\n    end\n    # A point (w = 1), divided by the resulting w for projections.\n    function transform_point(vector3 p) returns vector3\n        return this.transform(vector4(p.x, p.y, p.z, 1)).projected()\n    end\n    # A direction (w = 0): rotation and scale, no translation.\n    function transform_direction(vector3 d) returns vector3\n        return this.transform(vector4(d.x, d.y, d.z, 0)).xyz()\n    end\n    function transposed() returns mat4\n        return mat4(this.m0, this.m4, this.m8, this.m12, this.m1, this.m5, this.m9, this.m13,\n            this.m2, this.m6, this.m10, this.m14, this.m3, this.m7, this.m11, this.m15)\n    end\n    function determinant() returns double\n        var a = this\n        var s0 = a.m0 * a.m5 - a.m4 * a.m1\n        var s1 = a.m0 * a.m9 - a.m8 * a.m1\n        var s2 = a.m0 * a.m13 - a.m12 * a.m1\n        var s3 = a.m4 * a.m9 - a.m8 * a.m5\n        var s4 = a.m4 * a.m13 - a.m12 * a.m5\n        var s5 = a.m8 * a.m13 - a.m12 * a.m9\n        var c5 = a.m10 * a.m15 - a.m14 * a.m11\n        var c4 = a.m6 * a.m15 - a.m14 * a.m7\n        var c3 = a.m6 * a.m11 - a.m10 * a.m7\n        var c2 = a.m2 * a.m15 - a.m14 * a.m3\n        var c1 = a.m2 * a.m11 - a.m10 * a.m3\n        var c0 = a.m2 * a.m7 - a.m6 * a.m3\n        return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0\n    end\n    # The inverse; a matrix that cannot be inverted (determinant 0) raises ValueError.\n    function inverted() returns mat4\n        var a = this\n        var s0 = a.m0 * a.m5 - a.m4 * a.m1\n        var s1 = a.m0 * a.m9 - a.m8 * a.m1\n        var s2 = a.m0 * a.m13 - a.m12 * a.m1\n        var s3 = a.m4 * a.m9 - a.m8 * a.m5\n        var s4 = a.m4 * a.m13 - a.m12 * a.m5\n        var s5 = a.m8 * a.m13 - a.m12 * a.m9\n        var c5 = a.m10 * a.m15 - a.m14 * a.m11\n        var c4 = a.m6 * a.m15 - a.m14 * a.m7\n        var c3 = a.m6 * a.m11 - a.m10 * a.m7\n        var c2 = a.m2 * a.m15 - a.m14 * a.m3\n        var c1 = a.m2 * a.m11 - a.m10 * a.m3\n        var c0 = a.m2 * a.m7 - a.m6 * a.m3\n        var det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0\n        if math.abs(det) < EPSILON * EPSILON do\n            throw ValueError(\"mat4.inverted: the matrix cannot be inverted\")\n        end\n        var k = 1 / det\n        return mat4(\n            (a.m5 * c5 - a.m9 * c4 + a.m13 * c3) * k,\n            (-a.m1 * c5 + a.m9 * c2 - a.m13 * c1) * k,\n            (a.m1 * c4 - a.m5 * c2 + a.m13 * c0) * k,\n            (-a.m1 * c3 + a.m5 * c1 - a.m9 * c0) * k,\n            (-a.m4 * c5 + a.m8 * c4 - a.m12 * c3) * k,\n            (a.m0 * c5 - a.m8 * c2 + a.m12 * c1) * k,\n            (-a.m0 * c4 + a.m4 * c2 - a.m12 * c0) * k,\n            (a.m0 * c3 - a.m4 * c1 + a.m8 * c0) * k,\n            (a.m7 * s5 - a.m11 * s4 + a.m15 * s3) * k,\n            (-a.m3 * s5 + a.m11 * s2 - a.m15 * s1) * k,\n            (a.m3 * s4 - a.m7 * s2 + a.m15 * s0) * k,\n            (-a.m3 * s3 + a.m7 * s1 - a.m11 * s0) * k,\n            (-a.m6 * s5 + a.m10 * s4 - a.m14 * s3) * k,\n            (a.m2 * s5 - a.m10 * s2 + a.m14 * s1) * k,\n            (-a.m2 * s4 + a.m6 * s2 - a.m14 * s0) * k,\n            (a.m2 * s3 - a.m6 * s1 + a.m10 * s0) * k)\n    end\n    function translated(vector3 by) returns mat4\n        return mat4.translation(by) * this\n    end\n    function rotated(vector3 axis, double degrees) returns mat4\n        return mat4.rotation(axis, degrees) * this\n    end\n    function scaled(vector3 by) returns mat4\n        return mat4.scaling(by) * this\n    end\n    # The 16 numbers in column-major order, for uniforms and native code.\n    function values() returns double[]\n        return [this.m0, this.m1, this.m2, this.m3, this.m4, this.m5, this.m6, this.m7, this.m8,\n            this.m9, this.m10, this.m11, this.m12, this.m13, this.m14, this.m15]\n    end\n\n    static function identity() returns mat4\n        return mat4()\n    end\n    static function translation(vector3 by) returns mat4\n        return mat4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, by.x, by.y, by.z, 1)\n    end\n    static function scaling(vector3 by) returns mat4\n        return mat4(by.x, 0, 0, 0, 0, by.y, 0, 0, 0, 0, by.z, 0, 0, 0, 0, 1)\n    end\n    # A rotation by `degrees` around `axis` (counterclockwise looking down the axis).\n    static function rotation(vector3 axis, double degrees) returns mat4\n        var n = axis.normalized()\n        var a = degrees * DEGREES\n        var c = math.cos(a)\n        var s = math.sin(a)\n        var t = 1 - c\n        return mat4(\n            t * n.x * n.x + c, t * n.x * n.y + s * n.z, t * n.x * n.z - s * n.y, 0,\n            t * n.x * n.y - s * n.z, t * n.y * n.y + c, t * n.y * n.z + s * n.x, 0,\n            t * n.x * n.z + s * n.y, t * n.y * n.z - s * n.x, t * n.z * n.z + c, 0,\n            0, 0, 0, 1)\n    end\n    # A perspective projection with a vertical field of view in degrees; depth maps to -1..1.\n    static function perspective(double fov, double aspect, double near, double far) returns mat4\n        var f = 1 / math.tan(fov * DEGREES / 2)\n        var depth = near - far\n        return mat4(f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / depth, -1, 0, 0,\n            2 * far * near / depth, 0)\n    end\n    static function orthographic(double left, double right, double bottom, double top,\n            double near, double far) returns mat4\n        var w = right - left\n        var h = top - bottom\n        var d = far - near\n        return mat4(2 / w, 0, 0, 0, 0, 2 / h, 0, 0, 0, 0, -2 / d, 0, -(right + left) / w,\n            -(top + bottom) / h, -(far + near) / d, 1)\n    end\n    # A view matrix for a camera at `eye` looking at `target`.\n    static function look_at(vector3 eye, vector3 target, vector3 up) returns mat4\n        var f = (target - eye).normalized()\n        var s = f.cross(up).normalized()\n        var u = s.cross(f)\n        return mat4(s.x, u.x, -f.x, 0, s.y, u.y, -f.y, 0, s.z, u.z, -f.z, 0, -s.dot(eye),\n            -u.dot(eye), f.dot(eye), 1)\n    end\nend\n\n# A rotation in 3D. `quat()` is no rotation.\nstruct quat\n    double x = 0\n    double y = 0\n    double z = 0\n    double w = 1\n\n    # `a * b` rotates by b, then by a.\n    function operator *(quat b) returns quat\n        var a = this\n        return quat(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,\n            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,\n            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,\n            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)\n    end\n    function operator -() returns quat\n        return quat(-this.x, -this.y, -this.z, -this.w)\n    end\n    function dot(quat other) returns double\n        return this.x * other.x + this.y * other.y + this.z * other.z + this.w * other.w\n    end\n    function length() returns double\n        return math.sqrt(this.dot(this))\n    end\n    function normalized() returns quat\n        var size = this.length()\n        if size < EPSILON do\n            return quat()\n        end\n        return quat(this.x / size, this.y / size, this.z / size, this.w / size)\n    end\n    # The opposite rotation (for a unit quaternion).\n    function conjugate() returns quat\n        return quat(-this.x, -this.y, -this.z, this.w)\n    end\n    function inverted() returns quat\n        var d = this.dot(this)\n        if d < EPSILON do\n            return quat()\n        end\n        return quat(-this.x / d, -this.y / d, -this.z / d, this.w / d)\n    end\n    # A vector turned by this rotation.\n    function rotate(vector3 v) returns vector3\n        var q = vector3(this.x, this.y, this.z)\n        var t = q.cross(v) * 2\n        return v + t * this.w + q.cross(t)\n    end\n    # The shortest-path interpolation from this rotation to `to`.\n    function slerp(quat to, double t) returns quat\n        var target = to\n        var cosine = this.dot(to)\n        if cosine < 0 do\n            target = -to\n            cosine = -cosine\n        end\n        if cosine > 0.9995 do\n            return quat(this.x + (target.x - this.x) * t, this.y + (target.y - this.y) * t,\n                this.z + (target.z - this.z) * t, this.w + (target.w - this.w) * t).normalized()\n        end\n        var angle = math.acos(cosine)\n        var s = math.sin(angle)\n        var a = math.sin((1 - t) * angle) / s\n        var b = math.sin(t * angle) / s\n        return quat(this.x * a + target.x * b, this.y * a + target.y * b,\n            this.z * a + target.z * b, this.w * a + target.w * b)\n    end\n    function to_matrix() returns mat4\n        var q = this.normalized()\n        var xx = q.x * q.x\n        var yy = q.y * q.y\n        var zz = q.z * q.z\n        var xy = q.x * q.y\n        var xz = q.x * q.z\n        var yz = q.y * q.z\n        var wx = q.w * q.x\n        var wy = q.w * q.y\n        var wz = q.w * q.z\n        return mat4(1 - 2 * (yy + zz), 2 * (xy + wz), 2 * (xz - wy), 0,\n            2 * (xy - wz), 1 - 2 * (xx + zz), 2 * (yz + wx), 0,\n            2 * (xz + wy), 2 * (yz - wx), 1 - 2 * (xx + yy), 0,\n            0, 0, 0, 1)\n    end\n    # The axis (unit length) and angle in degrees.\n    function axis() returns vector3\n        var q = this.normalized()\n        var s = math.sqrt(math.max(1 - q.w * q.w, 0.0))\n        if s < EPSILON do\n            return vector3(1, 0, 0)\n        end\n        return vector3(q.x / s, q.y / s, q.z / s)\n    end\n    function angle() returns double\n        return 2 * math.acos(math.clamp(this.normalized().w, -1.0, 1.0)) / DEGREES\n    end\n\n    static function identity() returns quat\n        return quat()\n    end\n    static function from_axis_angle(vector3 axis, double degrees) returns quat\n        var n = axis.normalized()\n        var half = degrees * DEGREES / 2\n        var s = math.sin(half)\n        return quat(n.x * s, n.y * s, n.z * s, math.cos(half))\n    end\n    # Turns around x (pitch), then y (yaw), then z (roll), in degrees: the rotation applied\n    # last is listed last.\n    static function from_euler(double pitch, double yaw, double roll) returns quat\n        return quat.from_axis_angle(vector3(0, 0, 1), roll) * quat.from_axis_angle(vector3(0, 1, 0), yaw) *\n            quat.from_axis_angle(vector3(1, 0, 0), pitch)\n    end\n    # The rotation that turns direction `from` onto direction `to`.\n    static function between(vector3 from, vector3 to) returns quat\n        var a = from.normalized()\n        var b = to.normalized()\n        var d = a.dot(b)\n        if d < -0.999999 do\n            var axis = vector3(1, 0, 0).cross(a)\n            if axis.length() < 0.000001 do\n                axis = vector3(0, 1, 0).cross(a)\n            end\n            return quat.from_axis_angle(axis, 180)\n        end\n        var c = a.cross(b)\n        return quat(c.x, c.y, c.z, 1 + d).normalized()\n    end\nend\n",
+  xml: "# Reading and writing XML.\n#\n#     import xml\n#     var doc = xml.parse(\"<feed><entry id=\\\"1\\\"><title>Hi &amp; bye</title></entry></feed>\")\n#     for entry in doc.all(\"entry\") do\n#         print entry.get(\"id\"), entry.child(\"title\").text()\n#     end\n#     var note = xml.element(\"note\", {\"lang\": \"en\"})\n#     note.add(xml.element(\"body\").add_text(\"a < b\"))\n#     print note                       # <note lang=\"en\"><body>a &lt; b</body></note>\n#\n# `parse` returns the root element. Comments, processing instructions (`<?xml ...?>`) and the\n# DOCTYPE are skipped, as is text that is only whitespace (indentation between elements); CDATA\n# sections become text. The five predefined entities and numeric\n# character references are decoded. Malformed documents raise ValueError naming the line.\n\nprivate const char APOSTROPHE = char(\"'\")\n\n# An element, or (with `name` \"\") a run of text.\nclass node\n    string name\n    map<string, string> attributes = {}\n    node[] children = []\n    string content = \"\"\n\n    function is_text returns bool\n        return this.name == \"\"\n    end\n\n    # An attribute's value, or `default_value` when it is absent.\n    function get(string key, string default_value = \"\") returns string\n        if key in this.attributes do\n            return this.attributes[key]\n        end\n        return default_value\n    end\n\n    function has(string key) returns bool\n        return key in this.attributes\n    end\n\n    # Sets an attribute and returns this node, for chaining.\n    function set(string key, string value) returns node\n        this.attributes[key] = value\n        return this\n    end\n\n    # Appends a child and returns this node.\n    function add(node child) returns node\n        this.children.push(child)\n        return this\n    end\n\n    # Appends text and returns this node.\n    function add_text(string value) returns node\n        this.children.push(node(\"\", {}, [], value))\n        return this\n    end\n\n    # The child elements (text left out).\n    function element_children returns node[]\n        node[] out = []\n        for c in this.children do\n            if c.name != \"\" do\n                out.push(c)\n            end\n        end\n        return out\n    end\n\n    # The first child element named `tag`, or null.\n    function child(string tag) returns node?\n        for c in this.children do\n            if c.name == tag do\n                return c\n            end\n        end\n        return null\n    end\n\n    # Every element named `tag` below this one, in document order (\"*\" for all).\n    function all(string tag) returns node[]\n        node[] out = []\n        this.collect(tag, out)\n        return out\n    end\n\n    private function collect(string tag, node[] out) returns void\n        for c in this.children do\n            if c.name != \"\" do\n                if tag == \"*\" or c.name == tag do\n                    out.push(c)\n                end\n                c.collect(tag, out)\n            end\n        end\n    end\n\n    # The text of this node and everything below it.\n    function text returns string\n        if this.name == \"\" do\n            return this.content\n        end\n        var out = \"\"\n        for c in this.children do\n            out += c.text()\n        end\n        return out\n    end\n\n    # The XML of this node; `indent` > 0 puts each element on its own line.\n    function encode(int indent = 0) returns string\n        return this.write(indent, 0)\n    end\n\n    private function write(int indent, int depth) returns string\n        if this.name == \"\" do\n            return escape(this.content)\n        end\n        var pad = \"\"\n        if indent > 0 do\n            pad = \" \".repeat(indent * depth)\n        end\n        var out = pad + \"<\" + this.name\n        for key, value in this.attributes do\n            out += \" \" + key + \"=\\\"\" + escape(value, true) + \"\\\"\"\n        end\n        if this.children.length == 0 do\n            return out + \"/>\"\n        end\n        out += \">\"\n        bool elementsOnly = indent > 0\n        for c in this.children do\n            if c.name == \"\" do\n                elementsOnly = false\n            end\n        end\n        for c in this.children do\n            if elementsOnly do\n                out += \"\\n\" + c.write(indent, depth + 1)\n            else do\n                out += c.write(0, 0)\n            end\n        end\n        if elementsOnly do\n            out += \"\\n\" + pad\n        end\n        return out + \"</\" + this.name + \">\"\n    end\n\n    function to_string returns string\n        return this.encode()\n    end\nend\n\n# A new element.\nfunction element(string name, map<string, string> attributes = {}) returns node\n    return node(name, attributes)\nend\n\n# A text node.\nfunction text(string value) returns node\n    return node(\"\", {}, [], value)\nend\n\n# `value` with &, <, and > escaped (and quotes, for attribute values).\nfunction escape(string value, bool quotes = false) returns string\n    var out = value.replace(\"&\", \"&amp;\").replace(\"<\", \"&lt;\").replace(\">\", \"&gt;\")\n    if quotes do\n        out = out.replace(\"\\\"\", \"&quot;\").replace(\"'\", \"&apos;\")\n    end\n    return out\nend\n\n# Decodes entity and character references.\nfunction unescape(string value) returns string\n    if not value.contains(\"&\") do\n        return value\n    end\n    var out = \"\"\n    var chars = value.chars()\n    int i = 0\n    while i < chars.length do\n        if chars[i] != '&' do\n            out += chars[i]\n            i += 1\n            continue\n        end\n        int end_at = i + 1\n        while end_at < chars.length and chars[end_at] != ';' and end_at - i < 12 do\n            end_at += 1\n        end\n        if end_at >= chars.length or chars[end_at] != ';' do\n            out += chars[i]\n            i += 1\n            continue\n        end\n        var name = \"\".join(chars[i + 1..<end_at])\n        var decoded = entity(name)\n        if decoded == null do\n            out += \"&\" + name + \";\"\n        else do\n            out += decoded\n        end\n        i = end_at + 1\n    end\n    return out\nend\n\nprivate function entity(string name) returns string?\n    if name == \"amp\" do\n        return \"&\"\n    else if name == \"lt\" do\n        return \"<\"\n    else if name == \"gt\" do\n        return \">\"\n    else if name == \"quot\" do\n        return \"\\\"\"\n    else if name == \"apos\" do\n        return \"'\"\n    end\n    if name.starts_with(\"#x\") or name.starts_with(\"#X\") do\n        int code = 0\n        for c in name.slice(2).lower().chars() do\n            var digit = \"0123456789abcdef\".find(string(c))\n            if digit < 0 do\n                return null\n            end\n            code = code * 16 + digit\n        end\n        return string(char(code))\n    end\n    if name.starts_with(\"#\") do\n        try\n            return string(char(int(name.slice(1))))\n        catch CastError e\n            return null\n        end\n    end\n    return null\nend\n\n# Reads a document and returns its root element.\nfunction parse(string source) returns node\n    var reader = parser(source.chars())\n    return reader.document()\nend\n\n# The parser's state: the characters and the position in them.\nprivate class parser\n    char[] chars\n    int at = 0\n\n    function fail(string message) returns void\n        int line = 1\n        for i in 0..<this.at do\n            if i < this.chars.length and this.chars[i] == '\\n' do\n                line += 1\n            end\n        end\n        throw ValueError(\"XML line \" + string(line) + \": \" + message)\n    end\n\n    function starts(string text) returns bool\n        var cs = text.chars()\n        if this.at + cs.length > this.chars.length do\n            return false\n        end\n        for i in 0..<cs.length do\n            if this.chars[this.at + i] != cs[i] do\n                return false\n            end\n        end\n        return true\n    end\n\n    # Moves past `text`, which must come next.\n    function skip_past(string text) returns void\n        while this.at < this.chars.length and not this.starts(text) do\n            this.at += 1\n        end\n        if this.at >= this.chars.length do\n            this.fail(\"expected '\" + text + \"'\")\n        end\n        this.at += text.length\n    end\n\n    function spaces\n        while this.at < this.chars.length and (this.chars[this.at] == ' ' or this.chars[this.at] == '\\n' or\n                                               this.chars[this.at] == '\\t' or this.chars[this.at] == '\\r') do\n            this.at += 1\n        end\n    end\n\n    # Skips comments, processing instructions, and DOCTYPE declarations.\n    function misc\n        while true do\n            this.spaces()\n            if this.starts(\"<!--\") do\n                this.skip_past(\"-->\")\n            else if this.starts(\"<?\") do\n                this.skip_past(\"?>\")\n            else if this.starts(\"<!DOCTYPE\") or this.starts(\"<!doctype\") do\n                int depth = 0\n                while this.at < this.chars.length do\n                    var c = this.chars[this.at]\n                    this.at += 1\n                    if c == '[' do\n                        depth += 1\n                    else if c == ']' do\n                        depth -= 1\n                    else if c == '>' and depth <= 0 do\n                        break\n                    end\n                end\n            else do\n                return\n            end\n        end\n    end\n\n    function document returns node\n        this.misc()\n        if not this.starts(\"<\") do\n            this.fail(\"expected the root element\")\n        end\n        var root = this.element()\n        this.misc()\n        if this.at < this.chars.length do\n            this.fail(\"unexpected content after the root element\")\n        end\n        return root\n    end\n\n    function name returns string\n        var start = this.at\n        while this.at < this.chars.length do\n            var c = this.chars[this.at]\n            if c == ' ' or c == '\\n' or c == '\\t' or c == '\\r' or c == '/' or c == '>' or c == '=' or\n               c == '<' or c == '\"' or c == APOSTROPHE do\n                break\n            end\n            this.at += 1\n        end\n        if this.at == start do\n            this.fail(\"expected a name\")\n        end\n        return \"\".join(this.chars[start..<this.at])\n    end\n\n    function element returns node\n        this.at += 1 # <\n        var result = node(this.name())\n        while true do\n            this.spaces()\n            if this.at >= this.chars.length do\n                this.fail(\"unterminated tag <\" + result.name + \">\")\n            end\n            if this.starts(\"/>\") do\n                this.at += 2\n                return result\n            end\n            if this.chars[this.at] == '>' do\n                this.at += 1\n                break\n            end\n            var key = this.name()\n            this.spaces()\n            if this.at >= this.chars.length or this.chars[this.at] != '=' do\n                this.fail(\"attribute \" + key + \" needs a value\")\n            end\n            this.at += 1\n            this.spaces()\n            if this.at >= this.chars.length do\n                this.fail(\"attribute \" + key + \" needs a value\")\n            end\n            var quote = this.chars[this.at]\n            if quote != '\"' and quote != APOSTROPHE do\n                this.fail(\"attribute \" + key + \" needs a quoted value\")\n            end\n            this.at += 1\n            var start = this.at\n            while this.at < this.chars.length and this.chars[this.at] != quote do\n                this.at += 1\n            end\n            if this.at >= this.chars.length do\n                this.fail(\"unterminated attribute \" + key)\n            end\n            result.attributes[key] = unescape(\"\".join(this.chars[start..<this.at]))\n            this.at += 1\n        end\n        # Content up to the closing tag.\n        var buffer = \"\"\n        while true do\n            if this.at >= this.chars.length do\n                this.fail(\"missing </\" + result.name + \">\")\n            end\n            if this.starts(\"</\") do\n                if buffer.trim() != \"\" do\n                    result.children.push(node(\"\", {}, [], unescape(buffer)))\n                end\n                this.at += 2\n                var closing = this.name()\n                if closing != result.name do\n                    this.fail(\"</\" + closing + \"> closes <\" + result.name + \">\")\n                end\n                this.spaces()\n                if this.at >= this.chars.length or this.chars[this.at] != '>' do\n                    this.fail(\"expected '>' after </\" + closing)\n                end\n                this.at += 1\n                return result\n            end\n            if this.starts(\"<!--\") do\n                this.skip_past(\"-->\")\n            else if this.starts(\"<![CDATA[\") do\n                this.at += 9\n                var start = this.at\n                this.skip_past(\"]]>\")\n                if buffer.trim() != \"\" do\n                    result.children.push(node(\"\", {}, [], unescape(buffer)))\n                    buffer = \"\"\n                end\n                result.children.push(node(\"\", {}, [], \"\".join(this.chars[start..<this.at - 3])))\n            else if this.starts(\"<?\") do\n                this.skip_past(\"?>\")\n            else if this.chars[this.at] == '<' do\n                if buffer.trim() != \"\" do\n                    result.children.push(node(\"\", {}, [], unescape(buffer)))\n                    buffer = \"\"\n                end\n                result.children.push(this.element())\n            else do\n                var start = this.at\n                while this.at < this.chars.length and this.chars[this.at] != '<' do\n                    this.at += 1\n                end\n                buffer += \"\".join(this.chars[start..<this.at])\n            end\n        end\n        return result\n    end\nend\n",
+  markdown: "# Markdown to HTML.\n#\n#     import markdown\n#     import html\n#     print markdown.render(\"# Notes\\n\\nSome *emphasis* and `code`.\")\n#     var page = <html.article>{markdown.tree(\"- one\\n- two\")}</html.article>\n#\n# Covers what most documents use: ATX (`#`) and underlined headings, paragraphs, line breaks\n# (two trailing spaces or a backslash), emphasis (`*a*`, `_a_`, `**b**`, `__b__`, `~~s~~`),\n# code spans, fenced code blocks (with a `language-` class) and indented code, block quotes,\n# nested bullet and numbered lists (including `- [ ]` task items), links, images, autolinks\n# (`<https://...>`), tables with alignment, horizontal rules, and backslash escapes. Raw HTML\n# is escaped as text, so rendering untrusted Markdown is safe.\nimport html\n\n# The HTML for Markdown text.\nfunction render(string text) returns string\n    var lines = text.replace(\"\\t\", \"    \").lines()\n    return blocks(lines, 0, lines.length)\nend\n\n# The rendered HTML as markup nodes, to place inside other markup.\nfunction tree(string text) returns fragment\n    return html.parse(render(text))\nend\n\n# `text` with &, <, >, and \" escaped.\nfunction escape(string text) returns string\n    return text.replace(\"&\", \"&amp;\").replace(\"<\", \"&lt;\").replace(\">\", \"&gt;\").replace(\"\\\"\", \"&quot;\")\nend\n\nprivate function indentation(string line) returns int\n    int n = 0\n    for c in line.chars() do\n        if c != ' ' do\n            break\n        end\n        n += 1\n    end\n    return n\nend\n\nprivate function blank(string line) returns bool\n    return line.trim() == \"\"\nend\n\nprivate function heading_level(string line) returns int\n    var t = line.trim_start()\n    int n = 0\n    while n < t.length and n < 7 and t[n] == '#' do\n        n += 1\n    end\n    if n >= 1 and n <= 6 and (t.length == n or t[n] == ' ') do\n        return n\n    end\n    return 0\nend\n\nprivate function is_rule(string line) returns bool\n    var t = line.replace(\" \", \"\")\n    if t.length < 3 do\n        return false\n    end\n    for mark in [\"-\", \"*\", \"_\"] do\n        if t == mark.repeat(t.length) do\n            return true\n        end\n    end\n    return false\nend\n\nprivate function is_fence(string line) returns bool\n    var t = line.trim_start()\n    return t.starts_with(\"```\") or t.starts_with(\"~~~\")\nend\n\n# The marker of a list item (\"-\", \"*\", \"+\", or \"1.\" style) and the text after it, or null.\nprivate function list_marker(string line) returns string[]?\n    var t = line.trim_start()\n    if t.length >= 2 and (t[0] == '-' or t[0] == '*' or t[0] == '+') and t[1] == ' ' do\n        return [string(t[0]), t.slice(2)]\n    end\n    int n = 0\n    while n < t.length and t[n] >= '0' and t[n] <= '9' do\n        n += 1\n    end\n    if n > 0 and n < 10 and n + 1 < t.length and (t[n] == '.' or t[n] == ')') and t[n + 1] == ' ' do\n        return [t.slice(0, n + 1), t.slice(n + 2)]\n    end\n    return null\nend\n\nprivate function is_table_divider(string line) returns bool\n    var t = line.trim()\n    for c in t.chars() do\n        if c != '|' and c != '-' and c != ':' and c != ' ' do\n            return false\n        end\n    end\n    return t.contains(\"-\")\nend\n\nprivate function table_cells(string line) returns string[]\n    var t = line.trim()\n    if t.starts_with(\"|\") do\n        t = t.slice(1)\n    end\n    if t.ends_with(\"|\") and not t.ends_with(\"\\\\|\") do\n        t = t.slice(0, t.length - 1)\n    end\n    string[] cells = []\n    var cell = \"\"\n    var chars = t.chars()\n    int i = 0\n    while i < chars.length do\n        if chars[i] == '\\\\' and i + 1 < chars.length and chars[i + 1] == '|' do\n            cell += \"|\"\n            i += 2\n            continue\n        end\n        if chars[i] == '|' do\n            cells.push(cell.trim())\n            cell = \"\"\n        else do\n            cell += chars[i]\n        end\n        i += 1\n    end\n    cells.push(cell.trim())\n    return cells\nend\n\n# Block structure of lines[start..<stop].\nprivate function blocks(string[] lines, int start, int stop) returns string\n    var out = \"\"\n    int i = start\n    while i < stop do\n        var line = lines[i]\n        if blank(line) do\n            i += 1\n            continue\n        end\n        # Fenced code.\n        if is_fence(line) do\n            var fence = line.trim_start().slice(0, 3)\n            var language = line.trim_start().slice(3).trim()\n            string[] code = []\n            i += 1\n            while i < stop and not lines[i].trim_start().starts_with(fence) do\n                code.push(lines[i])\n                i += 1\n            end\n            i += 1\n            var cls = \"\"\n            if language != \"\" do\n                cls = \" class=\\\"language-\" + escape(language.split()[0]) + \"\\\"\"\n            end\n            out += \"<pre><code\" + cls + \">\" + escape(\"\\n\".join(code)) + (\"\\n\" if code.length > 0 else \"\") + \"</code></pre>\\n\"\n            continue\n        end\n        # Indented code.\n        if indentation(line) >= 4 do\n            string[] code = []\n            while i < stop and (indentation(lines[i]) >= 4 or blank(lines[i])) do\n                code.push(lines[i].slice(4) if lines[i].length >= 4 else \"\")\n                i += 1\n            end\n            while code.length > 0 and code[code.length - 1].trim() == \"\" do\n                code.pop()\n            end\n            out += \"<pre><code>\" + escape(\"\\n\".join(code)) + \"\\n</code></pre>\\n\"\n            continue\n        end\n        var level = heading_level(line)\n        if level > 0 do\n            var content = line.trim().slice(level).trim()\n            while content.ends_with(\"#\") do\n                content = content.slice(0, content.length - 1)\n            end\n            out += \"<h\" + string(level) + \">\" + inline(content.trim()) + \"</h\" + string(level) + \">\\n\"\n            i += 1\n            continue\n        end\n        if is_rule(line) do\n            out += \"<hr>\\n\"\n            i += 1\n            continue\n        end\n        # Block quotes.\n        if line.trim_start().starts_with(\">\") do\n            string[] inner = []\n            while i < stop and not blank(lines[i]) do\n                var t = lines[i].trim_start()\n                if t.starts_with(\">\") do\n                    t = t.slice(1)\n                    if t.starts_with(\" \") do\n                        t = t.slice(1)\n                    end\n                end\n                inner.push(t)\n                i += 1\n            end\n            out += \"<blockquote>\\n\" + blocks(inner, 0, inner.length) + \"</blockquote>\\n\"\n            continue\n        end\n        # Lists.\n        var marker = list_marker(line)\n        if marker != null do\n            var ordered = marker[0].length > 1\n            var base = indentation(line)\n            var items = \"\"\n            var first = marker[0]\n            while i < stop do\n                var m = list_marker(lines[i])\n                if m == null or indentation(lines[i]) != base or (m[0].length > 1) != ordered do\n                    break\n                end\n                string[] body = [m[1]]\n                i += 1\n                var loose = false\n                while i < stop do\n                    if blank(lines[i]) do\n                        if i + 1 < stop and indentation(lines[i + 1]) > base do\n                            body.push(\"\")\n                            loose = true\n                            i += 1\n                            continue\n                        end\n                        break\n                    end\n                    if indentation(lines[i]) > base do\n                        var cut = base + 2\n                        if ordered do\n                            cut = base + m[0].length + 1\n                        end\n                        body.push(lines[i].slice(cut) if indentation(lines[i]) >= cut else lines[i].trim_start())\n                        i += 1\n                        continue\n                    end\n                    if list_marker(lines[i]) == null and not blank(lines[i]) and heading_level(lines[i]) == 0 do\n                        body[body.length - 1] += \"\\n\" + lines[i].trim()\n                        i += 1\n                        continue\n                    end\n                    break\n                end\n                var head = body[0]\n                var check = \"\"\n                if head.starts_with(\"[ ] \") or head.starts_with(\"[x] \") or head.starts_with(\"[X] \") do\n                    check = \"<input type=\\\"checkbox\\\" disabled\" + (\" checked\" if head[1] != ' ' else \"\") + \"> \"\n                    body[0] = head.slice(4)\n                end\n                var inner = blocks(body, 0, body.length)\n                if not loose and inner.starts_with(\"<p>\") do\n                    # Tight items hold their text without a paragraph.\n                    var close = inner.find(\"</p>\")\n                    inner = inner.slice(3, close) + inner.slice(close + 4)\n                end\n                items += \"<li>\" + check + inner.trim() + \"</li>\\n\"\n                while i < stop and blank(lines[i]) and i + 1 < stop and list_marker(lines[i + 1]) != null and indentation(lines[i + 1]) == base do\n                    i += 1\n                end\n            end\n            if ordered do\n                var number = first.slice(0, first.length - 1)\n                var attr_start = \"\"\n                if number != \"1\" do\n                    attr_start = \" start=\\\"\" + number + \"\\\"\"\n                end\n                out += \"<ol\" + attr_start + \">\\n\" + items + \"</ol>\\n\"\n            else do\n                out += \"<ul>\\n\" + items + \"</ul>\\n\"\n            end\n            continue\n        end\n        # Tables: a header row, a divider, then rows.\n        if line.contains(\"|\") and i + 1 < stop and is_table_divider(lines[i + 1]) do\n            var header = table_cells(line)\n            var divider = table_cells(lines[i + 1])\n            string[] aligns = []\n            for d in divider do\n                var left = d.starts_with(\":\")\n                var right = d.ends_with(\":\")\n                aligns.push(\" style=\\\"text-align: center\\\"\" if left and right else (\" style=\\\"text-align: right\\\"\" if right else (\" style=\\\"text-align: left\\\"\" if left else \"\")))\n            end\n            var table = \"<table>\\n<thead>\\n<tr>\"\n            for c in 0..<header.length do\n                table += \"<th\" + (aligns[c] if c < aligns.length else \"\") + \">\" + inline(header[c]) + \"</th>\"\n            end\n            table += \"</tr>\\n</thead>\\n<tbody>\\n\"\n            i += 2\n            while i < stop and lines[i].contains(\"|\") and not blank(lines[i]) do\n                var cells = table_cells(lines[i])\n                table += \"<tr>\"\n                for c in 0..<header.length do\n                    var cell = cells[c] if c < cells.length else \"\"\n                    table += \"<td\" + (aligns[c] if c < aligns.length else \"\") + \">\" + inline(cell) + \"</td>\"\n                end\n                table += \"</tr>\\n\"\n                i += 1\n            end\n            out += table + \"</tbody>\\n</table>\\n\"\n            continue\n        end\n        # Setext headings: text underlined with === or ---.\n        if i + 1 < stop and lines[i + 1].trim() != \"\" and (lines[i + 1].trim().replace(\"=\", \"\") == \"\" or lines[i + 1].trim().replace(\"-\", \"\") == \"\") and list_marker(line) == null do\n            var tag = \"h1\" if lines[i + 1].trim()[0] == '=' else \"h2\"\n            out += \"<\" + tag + \">\" + inline(line.trim()) + \"</\" + tag + \">\\n\"\n            i += 2\n            continue\n        end\n        # A paragraph: lines up to a blank line or another block.\n        string[] para = []\n        while i < stop and not blank(lines[i]) do\n            var l = lines[i]\n            if para.length > 0 and (heading_level(l) > 0 or is_fence(l) or l.trim_start().starts_with(\">\") or\n                                    (list_marker(l) != null and indentation(l) < 4) or is_rule(l)) do\n                break\n            end\n            para.push(l)\n            i += 1\n        end\n        var joined = \"\"\n        for k in 0..<para.length do\n            var l = para[k]\n            var hard = l.ends_with(\"  \") or (l.ends_with(\"\\\\\") and not l.ends_with(\"\\\\\\\\\"))\n            var t = l.trim()\n            if t.ends_with(\"\\\\\") and hard do\n                t = t.slice(0, t.length - 1)\n            end\n            joined += inline(t)\n            if k + 1 < para.length do\n                joined += \"<br>\\n\" if hard else \"\\n\"\n            end\n        end\n        out += \"<p>\" + joined + \"</p>\\n\"\n    end\n    return out\nend\n\n# Inline markup: code spans, emphasis, links, images, autolinks, and escapes.\nfunction inline(string text) returns string\n    var chars = text.chars()\n    var out = \"\"\n    int i = 0\n    while i < chars.length do\n        var c = chars[i]\n        # Backslash escapes of punctuation.\n        if c == '\\\\' and i + 1 < chars.length and \"\\\\`*_{{}}[]()#+-.!|~<>\\\"\".contains(string(chars[i + 1])) do\n            out += escape(string(chars[i + 1]))\n            i += 2\n            continue\n        end\n        # Code spans: `code` or ``code with ` inside``.\n        if c == '`' do\n            int ticks = 0\n            while i + ticks < chars.length and chars[i + ticks] == '`' do\n                ticks += 1\n            end\n            var fence = \"`\".repeat(ticks)\n            var rest = \"\".join(chars[i + ticks..<chars.length])\n            var close = rest.find(fence)\n            if close >= 0 do\n                out += \"<code>\" + escape(rest.slice(0, close).trim()) + \"</code>\"\n                i += ticks + close + ticks\n                continue\n            end\n            out += fence\n            i += ticks\n            continue\n        end\n        # Autolinks: <https://...> and <name@example.com>.\n        if c == '<' do\n            var rest = \"\".join(chars[i + 1..<chars.length])\n            var close = rest.find(\">\")\n            if close > 0 do\n                var target = rest.slice(0, close)\n                if (target.starts_with(\"http://\") or target.starts_with(\"https://\") or target.starts_with(\"mailto:\")) and not target.contains(\" \") do\n                    out += \"<a href=\\\"\" + escape(target) + \"\\\">\" + escape(target) + \"</a>\"\n                    i += close + 2\n                    continue\n                end\n                if target.contains(\"@\") and not target.contains(\" \") and not target.contains(\":\") do\n                    out += \"<a href=\\\"mailto:\" + escape(target) + \"\\\">\" + escape(target) + \"</a>\"\n                    i += close + 2\n                    continue\n                end\n            end\n        end\n        # Images and links: ![alt](src \"title\") and [text](href \"title\").\n        if (c == '!' and i + 1 < chars.length and chars[i + 1] == '[') or c == '[' do\n            var image = c == '!'\n            var open = i + 1 if image else i\n            var link = link_at(chars, open)\n            if link != null do\n                var label = link[0]\n                var target = link[1]\n                var title = link[2]\n                var title_attr = \"\"\n                if title != \"\" do\n                    title_attr = \" title=\\\"\" + escape(title) + \"\\\"\"\n                end\n                if image do\n                    out += \"<img src=\\\"\" + escape(target) + \"\\\" alt=\\\"\" + escape(label) + \"\\\"\" + title_attr + \">\"\n                else do\n                    out += \"<a href=\\\"\" + escape(target) + \"\\\"\" + title_attr + \">\" + inline(label) + \"</a>\"\n                end\n                i = int(link[3])\n                continue\n            end\n        end\n        # Strong, emphasis, and strikethrough.\n        if c == '*' or c == '_' or c == '~' do\n            int run = 0\n            while i + run < chars.length and chars[i + run] == c do\n                run += 1\n            end\n            var word_inside = c == '_' and i > 0 and is_word(chars[i - 1])\n            if (c != '~' or run == 2) and not word_inside and i + run < chars.length and chars[i + run] != ' ' do\n                var width = 2 if run >= 2 else 1\n                var marker = string(c).repeat(width)\n                var rest = \"\".join(chars[i + width..<chars.length])\n                var close = closing(rest, marker, c)\n                if close > 0 do\n                    var tag = \"del\" if c == '~' else (\"strong\" if width == 2 else \"em\")\n                    out += \"<\" + tag + \">\" + inline(rest.slice(0, close)) + \"</\" + tag + \">\"\n                    i += width + close + width\n                    continue\n                end\n            end\n            out += escape(string(c).repeat(run))\n            i += run\n            continue\n        end\n        out += escape(string(c))\n        i += 1\n    end\n    return out\nend\n\nprivate function is_word(char c) returns bool\n    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')\nend\n\n# Where `marker` closes emphasis in `rest` (not after a space), or -1.\nprivate function closing(string rest, string marker, char c) returns int\n    int from = 0\n    while true do\n        var at = rest.slice(from).find(marker)\n        if at < 0 do\n            return -1\n        end\n        at += from\n        var after = at + marker.length\n        var before_ok = at > 0 and rest[at - 1] != ' '\n        var after_ok = after >= rest.length or rest[after] != c\n        if c == '_' and after < rest.length and is_word(rest[after]) do\n            after_ok = false\n        end\n        if before_ok and after_ok do\n            return at\n        end\n        from = at + 1\n    end\n    return -1\nend\n\n# A link starting at the `[` at `open`: [label, target, title, the index after it], or null.\nprivate function link_at(char[] chars, int open) returns string[]?\n    int depth = 0\n    int k = open\n    while k < chars.length do\n        if chars[k] == '\\\\' do\n            k += 2\n            continue\n        end\n        if chars[k] == '[' do\n            depth += 1\n        else if chars[k] == ']' do\n            depth -= 1\n            if depth == 0 do\n                break\n            end\n        end\n        k += 1\n    end\n    if k >= chars.length or k + 1 >= chars.length or chars[k + 1] != '(' do\n        return null\n    end\n    var label = \"\".join(chars[open + 1..<k])\n    int j = k + 2\n    int parens = 0\n    var inside = \"\"\n    while j < chars.length do\n        if chars[j] == '(' do\n            parens += 1\n        else if chars[j] == ')' do\n            if parens == 0 do\n                break\n            end\n            parens -= 1\n        end\n        inside += chars[j]\n        j += 1\n    end\n    if j >= chars.length do\n        return null\n    end\n    var target = inside.trim()\n    var title = \"\"\n    var space = target.find(\" \\\"\")\n    if space > 0 and target.ends_with(\"\\\"\") do\n        title = target.slice(space + 2, target.length - 1)\n        target = target.slice(0, space)\n    end\n    if target.starts_with(\"<\") and target.ends_with(\">\") do\n        target = target.slice(1, target.length - 1)\n    end\n    return [label, target, title, string(j + 1)]\nend\n",
+  bench: "# Timing and comparing code.\n#\n#     import bench\n#     var fast = bench.run(\"join\", function()\n#         var s = \"-\".join([\"a\", \"b\", \"c\"])\n#     end)\n#     var slow = bench.run(\"concat\", function()\n#         var s = \"a\" + \"-\" + \"b\" + \"-\" + \"c\"\n#     end)\n#     print bench.compare([fast, slow])\n#\n# `run` warms the code up, then repeats it in batches until about `seconds` have passed, so\n# quick and slow code both get a steady reading. Each batch is timed with the monotonic clock;\n# the result keeps the per-call time of every batch for the mean, median, best, and spread.\nimport time\nimport math\n\n# The timings of one benchmark, in seconds per call.\nclass result\n    string name\n    int calls\n    double mean\n    double median\n    double best\n    double worst\n    double deviation\n\n    # Calls per second at the median time.\n    function per_second returns double\n        if this.median <= 0.0 do\n            return 0.0\n        end\n        return 1.0 / this.median\n    end\n\n    # The spread as a percentage of the mean.\n    function spread returns double\n        if this.mean <= 0.0 do\n            return 0.0\n        end\n        return this.deviation / this.mean * 100.0\n    end\n\n    function to_string returns string\n        return this.name + \": \" + duration(this.median) + \"/call (best \" + duration(this.best) +\n            \", +-\" + string(math.round(this.spread() * 10.0) / 10.0) + \"%, \" + string(this.calls) +\n            \" calls)\"\n    end\nend\n\n# A stopwatch: `var t = bench.timer()`, then `t.lap()` and `t.elapsed()`.\nclass timer\n    double started = time.monotonic()\n    double last = time.monotonic()\n\n    # Seconds since the previous lap (or the start), starting a new lap.\n    function lap returns double\n        var now = time.monotonic()\n        var seconds = now - this.last\n        this.last = now\n        return seconds\n    end\n\n    # Seconds since the start.\n    function elapsed returns double\n        return time.monotonic() - this.started\n    end\n\n    function reset\n        this.started = time.monotonic()\n        this.last = this.started\n    end\nend\n\n# The seconds one call of `work` takes.\nfunction seconds(function() returns void work) returns double\n    var start = time.monotonic()\n    work()\n    return time.monotonic() - start\nend\n\n# A duration in the largest unit that keeps it above 1: ns, us, ms, or s.\nfunction duration(double seconds) returns string\n    var value = seconds\n    var unit = \"s\"\n    if seconds < 0.000001 do\n        value = seconds * 1000000000.0\n        unit = \"ns\"\n    else if seconds < 0.001 do\n        value = seconds * 1000000.0\n        unit = \"us\"\n    else if seconds < 1.0 do\n        value = seconds * 1000.0\n        unit = \"ms\"\n    end\n    var digits = 2\n    if value >= 100.0 do\n        digits = 0\n    else if value >= 10.0 do\n        digits = 1\n    end\n    var scale = math.pow(10.0, double(digits))\n    var rounded = math.round(value * scale) / scale\n    if digits == 0 do\n        return string(int(rounded)) + \" \" + unit\n    end\n    return string(rounded) + \" \" + unit\nend\n\n# Times `work` for about `seconds` (after a short warm-up) and returns the result.\nfunction measure(string name, function() returns void work, double seconds = 1.0) returns result\n    # Warm up, and find a batch size that takes about 10 ms.\n    int batch = 1\n    while true do\n        var start = time.monotonic()\n        for i in 0..<batch do\n            work()\n        end\n        var took = time.monotonic() - start\n        if took >= 0.01 or batch >= 1000000000 do\n            break\n        end\n        if took < 0.001 do\n            batch *= 10\n        else do\n            batch *= 2\n        end\n    end\n    double[] samples = []\n    int calls = 0\n    var begin = time.monotonic()\n    while samples.length < 5 or (time.monotonic() - begin < seconds and samples.length < 10000) do\n        var start = time.monotonic()\n        for i in 0..<batch do\n            work()\n        end\n        samples.push((time.monotonic() - start) / double(batch))\n        calls += batch\n    end\n    return summarize(name, samples, calls)\nend\n\n# Times `work`, prints the result, and returns it.\nfunction run(string name, function() returns void work, double seconds = 1.0) returns result\n    var r = measure(name, work, seconds)\n    print r\n    return r\nend\n\n# Statistics of per-call times.\nfunction summarize(string name, double[] samples, int calls) returns result\n    var sorted = samples.copy()\n    sorted.sort()\n    double total = 0.0\n    for s in sorted do\n        total += s\n    end\n    var mean = total / double(sorted.length)\n    double squares = 0.0\n    for s in sorted do\n        squares += (s - mean) * (s - mean)\n    end\n    var middle = sorted.length // 2\n    var median = sorted[middle]\n    if sorted.length % 2 == 0 do\n        median = (sorted[middle - 1] + sorted[middle]) / 2.0\n    end\n    return result(name, calls, mean, median, sorted[0], sorted[sorted.length - 1],\n                  math.sqrt(squares / double(sorted.length)))\nend\n\n# A table of results, fastest first, with each one's speed relative to the fastest.\nfunction compare(result[] results) returns string\n    if results.length == 0 do\n        return \"\"\n    end\n    var sorted = results.copy()\n    sorted.sort(function(result a, result b) => a.median < b.median)\n    var fastest = sorted[0].median\n    int width = 4\n    for r in sorted do\n        if r.name.length > width do\n            width = r.name.length\n        end\n    end\n    var out = \"name\".pad_end(width) + \"  \" + \"median\".pad_start(10) + \"  \" + \"best\".pad_start(10) + \"  relative\\n\"\n    for r in sorted do\n        var relative = \"fastest\"\n        if r != sorted[0] and fastest > 0.0 do\n            relative = string(math.round(r.median / fastest * 100.0) / 100.0) + \"x slower\"\n        end\n        out += r.name.pad_end(width) + \"  \" + duration(r.median).pad_start(10) + \"  \" +\n            duration(r.best).pad_start(10) + \"  \" + relative + \"\\n\"\n    end\n    return out\nend\n",
+  ansi: "# Colors, styles, cursor control, and prompts for terminal programs.\n#\n#     import ansi\n#     print ansi.green(\"ok\"), ansi.bold(\"3 files\"), ansi.rgb(\"warm\", 255, 160, 60)\n#     var name = ansi.prompt(\"Name\", \"world\")\n#     if ansi.confirm(\"Overwrite?\") do\n#         print ansi.progress(3, 10)\n#     end\n#\n# Styling functions return strings, so they compose: `ansi.bold(ansi.red(\"x\"))`. Colors are left\n# out (the text is returned unchanged) when the NO_COLOR environment variable is set or TERM is\n# \"dumb\"; `ansi.set_enabled(true)` forces them on, as for FORCE_COLOR.\nimport io\nimport os\n\nconst string ESC = \"\\u{1B}[\"\n\nbool active = detect()\n\nprivate function detect returns bool\n    if os.env(\"FORCE_COLOR\") != \"\" do\n        return true\n    end\n    return os.env(\"NO_COLOR\") == \"\" and os.env(\"TERM\") != \"dumb\"\nend\n\n# Whether styling functions add escape codes.\nfunction enabled returns bool\n    return active\nend\n\n# Turns escape codes on or off for every later call.\nfunction set_enabled(bool on)\n    active = on\nend\n\n# `text` wrapped in the SGR codes `codes` (such as \"1;31\") and a reset.\nfunction style(string text, string codes) returns string\n    if not active or codes == \"\" do\n        return text\n    end\n    return ESC + codes + \"m\" + text + ESC + \"0m\"\nend\n\nfunction bold(string text) returns string\n    return style(text, \"1\")\nend\nfunction dim(string text) returns string\n    return style(text, \"2\")\nend\nfunction italic(string text) returns string\n    return style(text, \"3\")\nend\nfunction underline(string text) returns string\n    return style(text, \"4\")\nend\nfunction inverse(string text) returns string\n    return style(text, \"7\")\nend\nfunction strike(string text) returns string\n    return style(text, \"9\")\nend\n\nfunction black(string text) returns string\n    return style(text, \"30\")\nend\nfunction red(string text) returns string\n    return style(text, \"31\")\nend\nfunction green(string text) returns string\n    return style(text, \"32\")\nend\nfunction yellow(string text) returns string\n    return style(text, \"33\")\nend\nfunction blue(string text) returns string\n    return style(text, \"34\")\nend\nfunction magenta(string text) returns string\n    return style(text, \"35\")\nend\nfunction cyan(string text) returns string\n    return style(text, \"36\")\nend\nfunction white(string text) returns string\n    return style(text, \"37\")\nend\nfunction gray(string text) returns string\n    return style(text, \"90\")\nend\n\n# A named color: black, red, green, yellow, blue, magenta, cyan, white, gray, or a bright_\n# variant (bright_red); with `background`, the background color instead.\nfunction color(string text, string name, bool background = false) returns string\n    var names = [\"black\", \"red\", \"green\", \"yellow\", \"blue\", \"magenta\", \"cyan\", \"white\"]\n    var bright = name.starts_with(\"bright_\")\n    var base = name\n    if bright do\n        base = name.slice(7)\n    end\n    if base == \"gray\" or base == \"grey\" do\n        return style(text, \"100\" if background else \"90\")\n    end\n    for i in 0..<names.length do\n        if names[i] == base do\n            var code = (40 if background else 30) + i + (60 if bright else 0)\n            return style(text, string(code))\n        end\n    end\n    throw ValueError(\"unknown color '\" + name + \"'\")\nend\n\n# 24-bit color (most terminals); `background` colors behind the text.\nfunction rgb(string text, int r, int g, int b, bool background = false) returns string\n    return style(text, (\"48\" if background else \"38\") + \";2;\" + string(r) + \";\" + string(g) + \";\" + string(b))\nend\n\n# One of the 256 palette colors.\nfunction color256(string text, int index, bool background = false) returns string\n    return style(text, (\"48\" if background else \"38\") + \";5;\" + string(index))\nend\n\n# `text` without escape sequences.\nfunction strip(string text) returns string\n    var out = \"\"\n    var chars = text.chars()\n    int i = 0\n    while i < chars.length do\n        if chars[i] == '\\u{1B}' and i + 1 < chars.length and chars[i + 1] == '[' do\n            i += 2\n            while i < chars.length and not ((chars[i] >= 'A' and chars[i] <= 'Z') or (chars[i] >= 'a' and chars[i] <= 'z')) do\n                i += 1\n            end\n            i += 1\n            continue\n        end\n        out += chars[i]\n        i += 1\n    end\n    return out\nend\n\n# The number of characters `text` shows, without escape sequences.\nfunction width(string text) returns int\n    return strip(text).length\nend\n\n# `text` padded with spaces to show `columns` characters (styled text keeps its codes).\nfunction pad(string text, int columns) returns string\n    var shown = width(text)\n    return text if shown >= columns else text + \" \".repeat(columns - shown)\nend\n\n# Cursor and screen control sequences, to write with io.write.\nfunction up(int n = 1) returns string\n    return ESC + string(n) + \"A\"\nend\nfunction down(int n = 1) returns string\n    return ESC + string(n) + \"B\"\nend\nfunction forward(int n = 1) returns string\n    return ESC + string(n) + \"C\"\nend\nfunction back(int n = 1) returns string\n    return ESC + string(n) + \"D\"\nend\n# Moves to a 1-based row and column.\nfunction move_to(int row, int column) returns string\n    return ESC + string(row) + \";\" + string(column) + \"H\"\nend\nfunction clear_screen returns string\n    return ESC + \"2J\" + ESC + \"H\"\nend\nfunction clear_line returns string\n    return \"\\r\" + ESC + \"2K\"\nend\nfunction hide_cursor returns string\n    return ESC + \"?25l\"\nend\nfunction show_cursor returns string\n    return ESC + \"?25h\"\nend\nfunction save_cursor returns string\n    return \"\\u{1B}7\"\nend\nfunction restore_cursor returns string\n    return \"\\u{1B}8\"\nend\n\n# Writes `text` over the current line, as for a status that keeps changing.\nfunction status(string text)\n    io.write(clear_line() + text)\n    io.flush()\nend\n\n# A progress bar such as `[#########-----------]  45%`.\nfunction progress(int done, int total, int columns = 30) returns string\n    var fraction = 1.0 if total <= 0 else double(done) / double(total)\n    if fraction < 0.0 do\n        fraction = 0.0\n    end\n    if fraction > 1.0 do\n        fraction = 1.0\n    end\n    var filled = int(fraction * double(columns))\n    var percent = string(int(fraction * 100.0)).pad_start(3)\n    return \"[\" + green(\"#\".repeat(filled)) + dim(\"-\".repeat(columns - filled)) + \"] \" + percent + \"%\"\nend\n\n# Asks a question and returns the answer, or `default_value` for an empty answer or the end\n# of input.\nfunction prompt(string question, string default_value = \"\") returns string\n    var shown = bold(question)\n    if default_value != \"\" do\n        shown += \" \" + dim(\"(\" + default_value + \")\")\n    end\n    io.write(shown + \": \")\n    io.flush()\n    var line = io.read_line()\n    if line == null do\n        return default_value\n    end\n    var answer = line.trim()\n    return default_value if answer == \"\" else answer\nend\n\n# Asks a yes/no question; an empty answer is `default_value`.\nfunction confirm(string question, bool default_value = false) returns bool\n    while true do\n        io.write(bold(question) + \" \" + dim(\"[Y/n]\" if default_value else \"[y/N]\") + \" \")\n        io.flush()\n        var line = io.read_line()\n        if line == null do\n            return default_value\n        end\n        var answer = line.trim().lower()\n        if answer == \"\" do\n            return default_value\n        end\n        if answer == \"y\" or answer == \"yes\" do\n            return true\n        end\n        if answer == \"n\" or answer == \"no\" do\n            return false\n        end\n        print yellow(\"Please answer y or n.\")\n    end\n    return default_value\nend\n\n# Shows numbered options and returns the index chosen (`default_index` for an empty answer).\nfunction choose(string question, string[] options, int default_index = 0) returns int\n    print bold(question)\n    for i in 0..<options.length do\n        var marker = cyan(\">\") if i == default_index else \" \"\n        print \" \" + marker + \" \" + string(i + 1) + \". \" + options[i]\n    end\n    while true do\n        io.write(dim(\"choose 1-\" + string(options.length)) + \" \" + dim(\"(\" + string(default_index + 1) + \")\") + \": \")\n        io.flush()\n        var line = io.read_line()\n        if line == null or line.trim() == \"\" do\n            return default_index\n        end\n        try\n            var n = int(line.trim())\n            if n >= 1 and n <= options.length do\n                return n - 1\n            end\n        catch CastError e\n        end\n        for i in 0..<options.length do\n            if options[i].lower() == line.trim().lower() do\n                return i\n            end\n        end\n        print yellow(\"Enter a number from 1 to \" + string(options.length) + \".\")\n    end\n    return default_index\nend\n\n# Rows of cells as aligned columns; the first row is bold when `header` is true.\nfunction table(string[][] rows, bool header = true) returns string\n    int[] widths = []\n    for row in rows do\n        for i in 0..<row.length do\n            if i >= widths.length do\n                widths.push(0)\n            end\n            if width(row[i]) > widths[i] do\n                widths[i] = width(row[i])\n            end\n        end\n    end\n    var out = \"\"\n    for r in 0..<rows.length do\n        var line = \"\"\n        for i in 0..<rows[r].length do\n            var cell = pad(rows[r][i], widths[i]) if i + 1 < rows[r].length else rows[r][i]\n            line += (\"  \" if i > 0 else \"\") + (bold(cell) if header and r == 0 else cell)\n        end\n        out += line + \"\\n\"\n    end\n    return out\nend\n",
+  cli: "# Command-line programs: flags, options, positional arguments, and subcommands, with generated\n# --help (and --version when the program has one).\n#\n#     import cli\n#     var app = cli.app(\"notes\", \"Keeps notes.\", \"1.2.0\")\n#     app.flag(\"verbose\", \"v\", \"print more\")\n#     var add = app.command(\"add\", \"add a note\")\n#     add.option(\"tag\", \"t\", \"a tag for the note\", \"misc\")\n#     add.positional(\"text\", \"the note\")\n#     var list = app.command(\"list\", \"show notes\")\n#     list.option(\"limit\", \"n\", \"how many to show\", \"10\")\n#\n#     var args = app.parse()             # os.args() by default\n#     match args.command\n#         case \"add\" do\n#             print \"adding\", args.get(\"text\"), \"tagged\", args.get(\"tag\")\n#         case \"list\" do\n#             print \"showing\", args.integer(\"limit\")\n#         else do\n#             print app.help()\n#     end\n#\n# Flags and options of a program also apply after its subcommands (`notes add -v hi`). `--x=1`,\n# `-x 1`, `-x1`, combined flags (`-vq`), and `--` (everything after it is positional) work as in\n# most tools. `parse` prints help and exits 0 for -h/--help, prints the version for --version,\n# and prints the problem with a usage line to standard error and exits 2 for a bad command line;\n# `parse_or_throw` raises `cli.usage_error` instead.\nimport io\nimport os\n\n# Raised by parse_or_throw for an invalid command line; `help` is the text to show with it.\nclass usage_error\n    string message\n    string help = \"\"\nend\n\n# One declared flag, option, or positional argument.\nclass argument\n    string name\n    string short = \"\"\n    string help = \"\"\n    bool takes_value = false\n    string default_value = \"\"\n    bool required = false\n    bool many = false\n    string env = \"\"\nend\n\n# The parsed command line.\nclass result\n    # The subcommand chosen, \"\" for none; nested subcommands are joined by spaces (\"remote add\").\n    string command = \"\"\n    map<string, string> values = {}\n    map<string, bool> flags = {}\n    map<string, string[]> lists = {}\n\n    # Whether a flag was given.\n    function flag(string name) returns bool\n        if name in this.flags do\n            return this.flags[name]\n        end\n        return false\n    end\n\n    # An option or positional value: the last one given, its default, or \"\".\n    function get(string name) returns string\n        if name in this.values do\n            return this.values[name]\n        end\n        return \"\"\n    end\n\n    # Whether an option or positional has a value (given or by default).\n    function has(string name) returns bool\n        return name in this.values\n    end\n\n    # A value as an int; raises ValueError for other text.\n    function integer(string name) returns int\n        var text = this.get(name)\n        try\n            return int(text)\n        catch CastError e\n            throw ValueError(name + \" expects a whole number, got '\" + text + \"'\")\n        end\n    end\n\n    # A value as a double; raises ValueError for other text.\n    function number(string name) returns double\n        var text = this.get(name)\n        try\n            return double(text)\n        catch CastError e\n            throw ValueError(name + \" expects a number, got '\" + text + \"'\")\n        end\n    end\n\n    # Every value of a repeated option or of a positional that takes several.\n    function list(string name) returns string[]\n        if name in this.lists do\n            return this.lists[name]\n        end\n        if name in this.values do\n            return [this.values[name]]\n        end\n        return []\n    end\nend\n\n# A program, or one of its subcommands.\nclass app\n    string name\n    string description = \"\"\n    string version = \"\"\n    argument[] options = []\n    argument[] positionals = []\n    app[] commands = []\n    string path = \"\"\n\n    # A switch: --name, or -s with a one-letter short name.\n    function flag(string name, string short = \"\", string help = \"\") returns app\n        this.options.push(argument(name, short, help))\n        return this\n    end\n\n    # An option with a value: --name value, --name=value, -s value, or -svalue. With `env`, an\n    # environment variable supplies the value when the option is not given.\n    function option(string name, string short = \"\", string help = \"\", string default_value = \"\",\n                    bool required = false, string env = \"\") returns app\n        this.options.push(argument(name, short, help, true, default_value, required, false, env))\n        return this\n    end\n\n    # A positional argument; `many` takes every remaining one (it must come last).\n    function positional(string name, string help = \"\", bool many = false, bool required = true,\n                        string default_value = \"\") returns app\n        this.positionals.push(argument(name, \"\", help, true, default_value, required, many))\n        return this\n    end\n\n    # Declares a subcommand and returns it, to declare its own arguments.\n    function command(string name, string help = \"\") returns app\n        var sub = app(name, help)\n        sub.path = (this.path + \" \" if this.path != \"\" else this.name + \" \") + name\n        this.commands.push(sub)\n        return sub\n    end\n\n    # The usage line, such as `usage: notes add [options] TEXT`.\n    function usage returns string\n        var line = \"usage: \" + (this.path if this.path != \"\" else this.name)\n        if this.options.length > 0 do\n            line += \" [options]\"\n        end\n        if this.commands.length > 0 do\n            line += \" <command>\"\n        end\n        for p in this.positionals do\n            var shown = p.name.upper() + (\"...\" if p.many else \"\")\n            line += (\" \" + shown if p.required else \" [\" + shown + \"]\")\n        end\n        return line\n    end\n\n    # The help text: usage, description, commands, arguments, and options.\n    function help returns string\n        var out = this.usage() + \"\\n\"\n        if this.description != \"\" do\n            out += \"\\n\" + this.description + \"\\n\"\n        end\n        if this.commands.length > 0 do\n            out += \"\\ncommands:\\n\"\n            for c in this.commands do\n                out += \"  \" + c.name.pad_end(24) + c.description + \"\\n\"\n            end\n        end\n        if this.positionals.length > 0 do\n            out += \"\\narguments:\\n\"\n            for p in this.positionals do\n                var text = p.help\n                if p.default_value != \"\" do\n                    text += \" (default: \" + p.default_value + \")\"\n                end\n                out += \"  \" + p.name.upper().pad_end(24) + text + \"\\n\"\n            end\n        end\n        out += \"\\noptions:\\n\"\n        out += \"  \" + \"-h, --help\".pad_end(24) + \"show this help and exit\\n\"\n        if this.version != \"\" do\n            out += \"  \" + \"--version\".pad_end(24) + \"show the version and exit\\n\"\n        end\n        for o in this.options do\n            var names = \"    --\" + o.name\n            if o.short != \"\" do\n                names = \"-\" + o.short + \", --\" + o.name\n            end\n            if o.takes_value do\n                names += \" \" + o.name.upper()\n            end\n            var text = o.help\n            if o.default_value != \"\" do\n                text += \" (default: \" + o.default_value + \")\"\n            end\n            if o.env != \"\" do\n                text += \" [$\" + o.env + \"]\"\n            end\n            if o.required do\n                text += \" (required)\"\n            end\n            out += \"  \" + names.pad_end(24) + text + \"\\n\"\n        end\n        if this.commands.length > 0 do\n            out += \"\\nRun '\" + (this.path if this.path != \"\" else this.name) + \" <command> --help' for a command's options.\\n\"\n        end\n        return out\n    end\n\n    # Parses arguments (the program's own by default), raising usage_error for an invalid\n    # command line. For --help the message is \"help\", for --version \"version\".\n    function parse_or_throw(string[] arguments = os.args()) returns result\n        var out = result()\n        argument[] known = []\n        this.parse_into(arguments, 0, out, known)\n        return out\n    end\n\n    # Parses arguments (the program's own by default); see the module comment for what it\n    # prints and when it exits.\n    function parse(string[] arguments = os.args()) returns result\n        try\n            return this.parse_or_throw(arguments)\n        catch usage_error problem\n            if problem.message == \"help\" do\n                io.write(problem.help)\n                os.exit(0)\n            end\n            if problem.message == \"version\" do\n                print this.name + \" \" + this.version\n                os.exit(0)\n            end\n            io.write_error(this.name + \": \" + problem.message + \"\\n\" + problem.help.lines()[0] + \"\\n\")\n            io.write_error(\"Try '\" + this.name + \" --help' for more information.\\n\")\n            os.exit(2)\n        end\n        return result()\n    end\n\n    private function find(argument[] known, string name, bool short) returns argument?\n        for i in 0..<known.length do\n            var o = known[known.length - 1 - i]\n            if (short and o.short == name) or (not short and o.name == name) do\n                return o\n            end\n        end\n        return null\n    end\n\n    private function store(result out, argument o, string value, string[] given)\n        if o.name in given do\n            out.lists[o.name].push(value)\n        else do\n            given.push(o.name)\n            out.lists[o.name] = [value]\n        end\n        out.values[o.name] = value\n    end\n\n    private function parse_into(string[] arguments, int first, result out, argument[] known) returns void\n        for o in this.options do\n            known.push(o)\n            if o.takes_value and o.default_value != \"\" do\n                out.values[o.name] = o.default_value\n            end\n            if o.takes_value and o.env != \"\" and os.env(o.env) != \"\" do\n                out.values[o.name] = os.env(o.env)\n            end\n        end\n        for p in this.positionals do\n            if p.default_value != \"\" do\n                out.values[p.name] = p.default_value\n            end\n        end\n        string[] loose = []\n        string[] given = []\n        bool literal = false\n        int i = first\n        while i < arguments.length do\n            var a = arguments[i]\n            i += 1\n            if literal or a == \"-\" or not a.starts_with(\"-\") do\n                # The first positional word may name a subcommand.\n                if not literal and loose.length == 0 and this.commands.length > 0 do\n                    for c in this.commands do\n                        if c.name == a do\n                            out.command = (out.command + \" \" if out.command != \"\" else \"\") + a\n                            this.check_required(out, given)\n                            c.parse_into(arguments, i, out, known)\n                            return\n                        end\n                    end\n                    throw usage_error(\"unknown command '\" + a + \"'\", this.help())\n                end\n                loose.push(a)\n                continue\n            end\n            if a == \"--\" do\n                literal = true\n                continue\n            end\n            if a == \"-h\" or a == \"--help\" do\n                throw usage_error(\"help\", this.help())\n            end\n            if a == \"--version\" and this.version != \"\" do\n                throw usage_error(\"version\", this.help())\n            end\n            if a.starts_with(\"--\") do\n                var body = a.slice(2)\n                var equals = body.find(\"=\")\n                var name = body\n                if equals >= 0 do\n                    name = body.slice(0, equals)\n                end\n                var found = this.find(known, name, false)\n                if found == null do\n                    throw usage_error(\"unknown option --\" + name + this.suggest(known, name), this.help())\n                end\n                if not found.takes_value do\n                    if equals >= 0 do\n                        throw usage_error(\"--\" + name + \" does not take a value\", this.help())\n                    end\n                    out.flags[name] = true\n                    continue\n                end\n                var value = \"\"\n                if equals >= 0 do\n                    value = body.slice(equals + 1)\n                else do\n                    if i >= arguments.length do\n                        throw usage_error(\"--\" + name + \" needs a value\", this.help())\n                    end\n                    value = arguments[i]\n                    i += 1\n                end\n                this.store(out, found, value, given)\n                continue\n            end\n            # Short options: -v, -vq (several flags), -o value, -ovalue.\n            var letters = a.slice(1).chars()\n            int k = 0\n            while k < letters.length do\n                var letter = string(letters[k])\n                var found = this.find(known, letter, true)\n                if found == null do\n                    throw usage_error(\"unknown option -\" + letter, this.help())\n                end\n                if not found.takes_value do\n                    out.flags[found.name] = true\n                    k += 1\n                    continue\n                end\n                var rest = a.slice(k + 2)\n                if rest == \"\" do\n                    if i >= arguments.length do\n                        throw usage_error(\"-\" + letter + \" needs a value\", this.help())\n                    end\n                    rest = arguments[i]\n                    i += 1\n                end\n                this.store(out, found, rest, given)\n                k = letters.length\n            end\n        end\n        int next = 0\n        for p in this.positionals do\n            if p.many do\n                string[] rest = []\n                while next < loose.length do\n                    rest.push(loose[next])\n                    next += 1\n                end\n                if rest.length == 0 and p.required and p.default_value == \"\" do\n                    throw usage_error(\"missing \" + p.name.upper(), this.help())\n                end\n                if rest.length > 0 do\n                    out.lists[p.name] = rest\n                    out.values[p.name] = rest[rest.length - 1]\n                end\n            else if next < loose.length do\n                out.values[p.name] = loose[next]\n                next += 1\n            else if p.required and p.default_value == \"\" do\n                throw usage_error(\"missing \" + p.name.upper(), this.help())\n            end\n        end\n        if next < loose.length do\n            throw usage_error(\"unexpected argument '\" + loose[next] + \"'\", this.help())\n        end\n        this.check_required(out, given)\n    end\n\n    private function check_required(result out, string[] given) returns void\n        for o in this.options do\n            if o.required and not (o.name in out.values) do\n                throw usage_error(\"--\" + o.name + \" is required\", this.help())\n            end\n        end\n    end\n\n    # \" (did you mean --verbose?)\" for a close option name, or \"\".\n    private function suggest(argument[] known, string name) returns string\n        for o in known do\n            if o.name.starts_with(name) or name.starts_with(o.name) or\n               (o.name.length > 2 and name.contains(o.name.slice(0, 3))) do\n                return \" (did you mean --\" + o.name + \"?)\"\n            end\n        end\n        return \"\"\n    end\nend\n",
 /* END LIBRARIES */
 };
 
@@ -4186,6 +4968,7 @@ function run(source, opts) {
   opts = opts || {};
   const I = new Interp(opts);
   if (opts.stdin) I.stdin = opts.stdin.slice();
+  I.mainName = opts.name || "main.fw"; I.mainSource = source;
   const r = I.run(source, opts.name);
   r.interp = I;
   // an app: a top-level returned element, a served "/" route, or a desktop window
@@ -4199,7 +4982,7 @@ function run(source, opts) {
         else if (typeof v === "string") r.text = v;
         r.served = root.route;
       } catch (e) {
-        if (e instanceof FwThrow) { I.errOut(`Flywheel runtime error: ${I.describeError(e.value)}`); r.status = 1; } else throw e;
+        if (e instanceof FwThrow) { I.report(I.runtimeReport(e)); r.status = 1; } else throw e;
       }
     } else if (I.windows.length && I.windows[0].tree) { r.value = I.windows[0].tree; r.window = I.windows[0]; }
   }
@@ -4219,7 +5002,7 @@ class Session {
   exec(source) { return this.I.run(source, "repl", true); }
 }
 
-const api = { libraries: FW_LIBRARIES, run, parse, Session, Interp, FwElement, FwFunc, Bound, Native, CompileError, version: "2.9 (beta-9) flywheel.js" };
+const api = { libraries: FW_LIBRARIES, run, parse, bareCalls, Session, Interp, FwElement, FwFunc, Bound, Native, CompileError, formatDiagnostic, compileReport, excerptParts, version: VERSION_NUMBER + " (beta-17) flywheel.js" };
 root.Flywheel = api;
 if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof self !== "undefined" ? self : typeof globalThis !== "undefined" ? globalThis : this);

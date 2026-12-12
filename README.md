@@ -35,8 +35,18 @@ solenoid my-project       # or another one
   C#, Kotlin, Scala, Dart, Swift, Perl, PowerShell, Dockerfiles, and diffs.
 - **Suggestions** for Flywheel: variables, functions, and classes of the file, the functions
   of a module after `module.` (library modules with their signatures, your own modules, and
-  installed packages), members after `this.`, module names after `import`, markup tags,
-  snippets, and library modules you have not imported yet (choosing one adds the import).
+  installed packages), members after `this.`, module names after `import`, markup tags
+  (`<html.h1>` after a plain `import html`) and the closing tag after `</`, the project's files
+  and folders inside path strings (`fs.read("data/`, `import "lib/`), snippets, and library
+  modules you have not imported yet (choosing one adds the import). Suggestions come from a
+  cached index of the file, so they keep up on large files.
+- **Whole-line templates**: type `__page__`, `__window__`, `__server__`, `__main__`,
+  `__class__`, `__test__`, `__cli__`, `__try__`, `__for__`, or `__match__` at the start of a
+  line and press Tab. `__page__` writes an `<html>` page and adds `import html.*`; `__window__`
+  writes `var window = desktop.window()`, `window.load <> ... </>`, and `window.run`, adding
+  `import desktop` when the file lacks it.
+- **Ghost parentheses** (Editor › ghost parentheses, off by default): calls written without
+  parentheses show them dark grey, so `print 123` reads `print(123)`; they are not in the text.
   Hover shows a declaration or a library function's signature; **F12** or Ctrl+click goes
   to a definition, also in another file.
 - **Errors while you type**, underlined and listed under Problems: Flywheel through the
@@ -93,8 +103,8 @@ One of `flywheel dark`, `flywheel light`, `midnight`, `ember`, `paper`.
 > run = F5
 ```
 
-Sections: **Editor** (font, size, tab size, word wrap, suggestions, checking, auto save,
-format on save), **Feel**, **Theme** and its **Colors** (every color of the interface and of
+Sections: **Editor** (font, size, tab size, word wrap, suggestions, ghost parentheses, checking,
+auto save, format on save), **Feel**, **Theme** and its **Colors** (every color of the interface and of
 the syntax), **Run** (the command per file extension), **Browser**, and **Keys**.
 
 ## In the browser

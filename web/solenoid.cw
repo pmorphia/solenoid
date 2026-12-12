@@ -26,6 +26,11 @@ Suggestions of variables, functions, modules, and keywords while typing:
 
 > suggestions = on
 
+Show dark grey parentheses on calls written without them, so `print 123` shows as
+`print(123)`. They are not part of the text:
+
+> ghost parentheses = off
+
 Check the file for errors while typing, and underline them:
 
 > check while typing = on

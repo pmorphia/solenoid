@@ -30,18 +30,18 @@ const KW = new Set(KEYWORDS), TY = new Set(TYPES), CO = new Set(CONSTANTS);
 const M = (doc, members) => ({ doc, members });
 const LIBRARY = {
   args: M("Command-line argument parsing.", {
-    Parser: ["Parser(string name, string description)", "A parser with flag(), option(), positional(), parse(os.args())."],
-    Usage: ["Usage", "Raised by parse_or_throw for wrong arguments."] }),
+    parser: ["parser(string name, string description)", "A parser with flag(), option(), positional(), parse(os.args())."],
+    usage: ["usage", "Raised by parse_or_throw for wrong arguments."] }),
   bigint: M("Arbitrary-precision integers.", {
     of: ["of(int n)", "A big integer from an int."], parse: ["parse(string text)", "A big integer from text."] }),
   cogwheel: M("Cogwheel (.cw) configuration: Markdown with sections and `> key = value` entries.", {
-    confile: ["confile(string path) returns Node", "Reads a .cw file."],
-    parse: ["parse(string text) returns Node", "Reads .cw text."],
+    confile: ["confile(string path) returns node", "Reads a .cw file."],
+    parse: ["parse(string text) returns node", "Reads .cw text."],
     quote: ["quote(string value) returns string", "How a value is written."],
     unquote: ["unquote(string text) returns string", "How a written value is read."],
-    from_markup: ["from_markup(element) returns Node", "A document from <cogwheel.cw> markup."],
+    from_markup: ["from_markup(element) returns node", "A document from <cogwheel.cw> markup."],
     render: ["render(element) returns string", ".cw text from markup."],
-    Node: ["Node", "A document, section, entry, or text: get, set, find, sections, entries, save."] }),
+    node: ["node", "A document, section, entry, or text: get, set, find, sections, entries, save."] }),
   collections: M("Collection helpers.", { range: ["range(int start = 0, int end) returns int[]", "The integers of a half-open interval."] }),
   compress: M("gzip, zlib, deflate, CRC-32, and zip archives.", {
     gzip: ["gzip(string text, int level = 6) returns string", "gzip-compresses."], gunzip: ["gunzip(string data) returns string", "Reads gzip data."],
@@ -61,7 +61,7 @@ const LIBRARY = {
     parse: ["parse(string text, char separator = ',') returns string[][]", ""],
     parse_records: ["parse_records(string text) returns map<string, string>[]", "Rows keyed by the first row's names."],
     format: ["format(string[][] rows) returns string", ""], format_row: ["format_row(string[] fields) returns string", ""] }),
-  decimal: M("Exact decimal numbers.", { parse: ["parse(string text)", ""], of: ["of(int n)", ""], Rounding: ["Rounding", "HalfEven, HalfUp, Down, Up, Floor, Ceiling."] }),
+  decimal: M("Exact decimal numbers.", { parse: ["parse(string text)", ""], of: ["of(int n)", ""], rounding: ["rounding", "HalfEven, HalfUp, Down, Up, Floor, Ceiling."] }),
   desktop: M("Native windows that show markup.", {
     window: ["window(string title = \"Flywheel\", int width = 960, int height = 640)", "A window: load(tree), bind(name, f), eval(script), run()."],
     Window: ["Window", "Alias of desktop.window."],
@@ -72,7 +72,15 @@ const LIBRARY = {
     base64url_encode: ["base64url_encode(string) returns string", ""], base64url_decode: ["base64url_decode(string) returns string", ""],
     hex_encode: ["hex_encode(string) returns string", ""], hex_decode: ["hex_decode(string) returns string", ""],
     url_encode: ["url_encode(string) returns string", ""], url_decode: ["url_decode(string) returns string", ""],
-    form_encode: ["form_encode(string) returns string", ""], form_decode: ["form_decode(string) returns string", ""] }),
+    form_encode: ["form_encode(string) returns string", ""], form_decode: ["form_decode(string) returns string", ""],
+    byte_length: ["byte_length(string) returns int", "The number of bytes (UTF-8)."], byte_at: ["byte_at(string, int index) returns int", "One byte, 0 to 255."],
+    byte_slice: ["byte_slice(string, int start, int end = -1) returns string", "Bytes start up to end."], byte: ["byte(int value) returns string", "A one-byte string."],
+    xor: ["xor(string data, string key) returns string", "Each byte XORed with the repeating key."] }),
+  ffi: M("Calls C functions of shared libraries at run time.", {
+    open: ["open(string library) returns int", "Loads a library: \"m\", \"libc.so.6\", \"user32\"; \"\" is the program itself."],
+    symbol: ["symbol(int library, string name) returns int", "A function's address."],
+    call: ["call(int function, string signature, ...)", "Calls it: ffi.call(cos, \"double(double)\", 0.5)."],
+    string: ["string(int pointer) returns string", "The C string at an address."], close: ["close(int library)", ""] }),
   flywheel: M("Runs other Flywheel programs and returns what they return.", {
     run: ["run(string file, string[] args = []) returns json.value", ""], desktop: ["desktop(string file, string[] args = [])", ""],
     serve: ["serve(string file, int port = 8000, string host = \"127.0.0.1\")", ""], debug: ["debug(string file, string[] args = [])", ""],
@@ -115,7 +123,7 @@ const LIBRARY = {
   log: M("Leveled logging to standard error.", {
     debug: ["debug(string message, map<string, string> fields = {})", ""], info: ["info(string message, map<string, string> fields = {})", ""],
     warn: ["warn(string message, map<string, string> fields = {})", ""], error: ["error(string message, map<string, string> fields = {})", ""],
-    set_level: ["set_level(log.Level level)", ""], set_level_name: ["set_level_name(string name)", ""], use_json: ["use_json(bool on)", ""], to_file: ["to_file(string path)", ""] }),
+    set_level: ["set_level(log.level level)", ""], set_level_name: ["set_level_name(string name)", ""], use_json: ["use_json(bool on)", ""], to_file: ["to_file(string path)", ""] }),
   math: M("Numeric functions and random numbers.", {
     PI: ["PI", "3.14159…"], TAU: ["TAU", "2π"], E: ["E", "2.71828…"], INF: ["INF", ""], NAN: ["NAN", ""],
     sqrt: ["sqrt(double x) returns double", ""], sin: ["sin(double x) returns double", ""], cos: ["cos(double x) returns double", ""], tan: ["tan(double x) returns double", ""],
@@ -170,7 +178,7 @@ const LIBRARY = {
     today: ["today() returns string", "2026-11-04"], clock: ["clock() returns string", "14:05:09"], timestamp: ["timestamp() returns string", "ISO 8601, UTC."] }),
   toml: M("TOML 1.0.", { parse: ["parse(string text) returns json.value", ""] }),
   url: M("URLs.", {
-    parse: ["parse(string text) returns url.Url", ""], join: ["join(string base, string reference) returns string", ""], encode: ["encode(string) returns string", ""],
+    parse: ["parse(string text) returns url.url", ""], join: ["join(string base, string reference) returns string", ""], encode: ["encode(string) returns string", ""],
     decode: ["decode(string) returns string", ""], parse_query: ["parse_query(string text) returns map<string, string>", ""], query_string: ["query_string(map<string, string>) returns string", ""] }),
   uuid: M("UUIDs.", { v4: ["v4() returns string", "A random UUID."], v7: ["v7() returns string", "A time-ordered UUID."], is_valid: ["is_valid(string text) returns bool", ""] }),
   web: M("HTTP servers and client.", {
@@ -185,6 +193,90 @@ const LIBRARY = {
     json: ["json(value, int status = 200) returns web.response", ""], redirect: ["redirect(string location, int status = 302) returns web.response", ""],
     request: ["web.request", "method, path, query, headers, body, params, form, remote."], response: ["web.response", "status, body, headers."] }),
   yaml: M("YAML 1.2.", { parse: ["parse(string text) returns json.value", ""] }),
+  ansi: M("Colors, styles, cursor control, and prompts for terminal programs.", {
+    ESC: ["ESC", ""],
+    enabled: ["enabled returns bool", "Whether styling functions add escape codes."],
+    set_enabled: ["set_enabled(bool on)", "Turns escape codes on or off for every later call."],
+    style: ["style(string text, string codes) returns string", "`text` wrapped in the SGR codes `codes` (such as \"1;31\") and a reset."],
+    bold: ["bold(string text) returns string", ""],
+    dim: ["dim(string text) returns string", ""],
+    italic: ["italic(string text) returns string", ""],
+    underline: ["underline(string text) returns string", ""],
+    inverse: ["inverse(string text) returns string", ""],
+    strike: ["strike(string text) returns string", ""],
+    black: ["black(string text) returns string", ""],
+    red: ["red(string text) returns string", ""],
+    green: ["green(string text) returns string", ""],
+    yellow: ["yellow(string text) returns string", ""],
+    blue: ["blue(string text) returns string", ""],
+    magenta: ["magenta(string text) returns string", ""],
+    cyan: ["cyan(string text) returns string", ""],
+    white: ["white(string text) returns string", ""],
+    gray: ["gray(string text) returns string", ""],
+    color: ["color(string text, string name, bool background = false) returns string", "A named color: black, red, green, yellow, blue, magenta, cyan, white, gray, or a bright_ variant (bright_red); with `background`, the background color instead."],
+    rgb: ["rgb(string text, int r, int g, int b, bool background = false) returns string", "24-bit color (most terminals); `background` colors behind the text."],
+    color256: ["color256(string text, int index, bool background = false) returns string", "One of the 256 palette colors."],
+    strip: ["strip(string text) returns string", "`text` without escape sequences."],
+    width: ["width(string text) returns int", "The number of characters `text` shows, without escape sequences."],
+    pad: ["pad(string text, int columns) returns string", "`text` padded with spaces to show `columns` characters (styled text keeps its codes)."],
+    up: ["up(int n = 1) returns string", "Cursor and screen control sequences, to write with io.write."],
+    down: ["down(int n = 1) returns string", ""],
+    forward: ["forward(int n = 1) returns string", ""],
+    back: ["back(int n = 1) returns string", ""],
+    move_to: ["move_to(int row, int column) returns string", "Moves to a 1-based row and column."],
+    clear_screen: ["clear_screen returns string", ""],
+    clear_line: ["clear_line returns string", ""],
+    hide_cursor: ["hide_cursor returns string", ""],
+    show_cursor: ["show_cursor returns string", ""],
+    save_cursor: ["save_cursor returns string", ""],
+    restore_cursor: ["restore_cursor returns string", ""],
+    status: ["status(string text)", "Writes `text` over the current line, as for a status that keeps changing."],
+    progress: ["progress(int done, int total, int columns = 30) returns string", "A progress bar such as `[#########-----------]  45%`."],
+    prompt: ["prompt(string question, string default_value = \"\") returns string", "Asks a question and returns the answer, or `default_value` for an empty answer or the end of input."],
+    confirm: ["confirm(string question, bool default_value = false) returns bool", "Asks a yes/no question; an empty answer is `default_value`."],
+    choose: ["choose(string question, string[] options, int default_index = 0) returns int", "Shows numbered options and returns the index chosen (`default_index` for an empty answer)."],
+    table: ["table(string[][] rows, bool header = true) returns string", "Rows of cells as aligned columns; the first row is bold when `header` is true."],
+  }),
+  bench: M("Timing and comparing code.", {
+    result: ["result", "The timings of one benchmark, in seconds per call."],
+    timer: ["timer", "A stopwatch: `var t = bench.timer()`, then `t.lap()` and `t.elapsed()`."],
+    seconds: ["seconds(function() returns void work) returns double", "The seconds one call of `work` takes."],
+    duration: ["duration(double seconds) returns string", "A duration in the largest unit that keeps it above 1: ns, us, ms, or s."],
+    measure: ["measure(string name, function() returns void work, double seconds = 1.0) returns result", "Times `work` for about `seconds` (after a short warm-up) and returns the result."],
+    run: ["run(string name, function() returns void work, double seconds = 1.0) returns result", "Times `work`, prints the result, and returns it."],
+    summarize: ["summarize(string name, double[] samples, int calls) returns result", "Statistics of per-call times."],
+    compare: ["compare(result[] results) returns string", "A table of results, fastest first, with each one's speed relative to the fastest."],
+  }),
+  cli: M("Command-line programs: flags, options, positional arguments, and subcommands, with generated", {
+    usage_error: ["usage_error", "Raised by parse_or_throw for an invalid command line; `help` is the text to show with it."],
+    argument: ["argument", "One declared flag, option, or positional argument."],
+    result: ["result", "The parsed command line."],
+    app: ["app", "A program, or one of its subcommands."],
+  }),
+  markdown: M("Markdown to HTML.", {
+    render: ["render(string text) returns string", "The HTML for Markdown text."],
+    tree: ["tree(string text) returns fragment", "The rendered HTML as markup nodes, to place inside other markup."],
+    escape: ["escape(string text) returns string", "`text` with &, <, >, and \" escaped."],
+    inline: ["inline(string text) returns string", "Inline markup: code spans, emphasis, links, images, autolinks, and escapes."],
+  }),
+  websocket: M("WebSocket clients and servers (RFC 6455), for live pages and apps.", {
+    connection: ["connection", "One open WebSocket."],
+    accept: ["accept(net.socket socket) returns connection", "Completes the server side of the handshake on a socket a listener accepted."],
+    connect: ["connect(string url, map<string, string> headers = {}) returns connection", "Connects to a ws:// URL."],
+    serve: ["serve(int port, function(connection) returns void handler, string host = \"0.0.0.0\")", "Accepts clients on `port` forever, running `handler` for each on its own thread; the connection closes when the handler returns."],
+  }),
+  xml: M("Reading and writing XML.", {
+    node: ["node", "An element, or (with `name` \"\") a run of text."],
+    element: ["element(string name, map<string, string> attributes = {}) returns node", "A new element."],
+    text: ["text(string value) returns node", "A text node."],
+    escape: ["escape(string value, bool quotes = false) returns string", "`value` with &, <, and > escaped (and quotes, for attribute values)."],
+    unescape: ["unescape(string value) returns string", "Decodes entity and character references."],
+    parse: ["parse(string source) returns node", "Reads a document and returns its root element."],
+  }),
+  vecmath: M("Matrices and quaternions for games and graphics, over the built-in vector3 and vector4.", {
+
+  }),
+
 };
 
 /* Methods of built-in values, suggested after `value.` */
@@ -227,6 +319,21 @@ const SNIPPETS = [
   ["page", "import html.*\n\nreturn <html>\n\t<head><title>${Title}</title></head>\n\t<body>\n\t\t<h1>${Hello}</h1>\n\t</body>\n</html>", "a page (flywheel --serve / desktop)"],
   ["lambda", "function(${int x}) => ${x}", "expression lambda"],
   ["main", "function main() returns void\n\t${}\nend\n\nmain()", "main function"],
+];
+
+/* Whole-line templates: type the name at the start of a line and choose it (Tab). `module` is
+ * imported first when the file does not import it. */
+const TEMPLATES = [
+  ["__page__", "an HTML page (adds import html.*)", "html.*", "<html>\n\t<head>\n\t\t<title>${Title}</title>\n\t</head>\n\t<body>\n\t\t${}\n\t</body>\n</html>"],
+  ["__window__", "a desktop window (adds import desktop)", "desktop", "var window = desktop.window()\nwindow.load <>\n\t${}\n</>\nwindow.run"],
+  ["__server__", "a web server (adds import web and html.*)", "web", "function ${home} returns element\n\treturn <h1>${Hello}</h1>\nend\nprint web.serve(\"/\", home, ${8080})\nweb.wait\n${}"],
+  ["__main__", "a main function and its call", "", "function main returns void\n\t${}\nend\nmain"],
+  ["__class__", "a class with a constructor", "", "class ${Name}\n\t${int} ${value}\n\tconstructor(int value)\n\t\tthis.value = value\n\tend\n\t${}\nend"],
+  ["__test__", "a test function (adds import testing)", "testing", "function test_${name} returns void\n\ttesting.assert_equal(${actual}, ${expected})\nend${}"],
+  ["__cli__", "a command-line program (adds import cli)", "cli", "var app = cli.app(\"${name}\", \"${what it does}\")\napp.flag(\"verbose\", \"v\", \"print more\")\nvar options = app.parse()\n${}"],
+  ["__try__", "try / catch / finally", "", "try\n\t${}\ncatch ${Error} ${e}\n\tprint e\nfinally\n\t\nend"],
+  ["__for__", "a for loop over a range", "", "for ${i} in ${0}..<${10} do\n\t${}\nend"],
+  ["__match__", "a match statement", "", "match ${value}\n\tcase ${pattern} do\n\t\t${}\n\telse do\n\t\t\nend"],
 ];
 
 /* ------------------------------------------------------------------ highlighting */
@@ -359,7 +466,16 @@ const IMPORT = /^\s*import(?:\+\+)?\s+(?:(c|cxx|rust|zig)\s+)?("?)([\w./:*-]+)\2
 /* The names a Flywheel file declares:
  * [{ name, kind: function|method|class|interface|enum|variable|field|constant|module, line (1-based),
  *    detail, container, doc, module }] */
+const symbolCache = new Map();   // text -> symbols, for the last few texts (suggestions ask on every key)
 function symbols(text) {
+  const cached = symbolCache.get(text);
+  if (cached) return cached;
+  const out = scan(text);
+  if (symbolCache.size >= 6) symbolCache.delete(symbolCache.keys().next().value);
+  symbolCache.set(text, out);
+  return out;
+}
+function scan(text) {
   const out = [];
   const lines = text.split("\n");
   const stack = [];   // { indent, name, kind }
@@ -397,7 +513,9 @@ function symbols(text) {
       if (m[2]) out.push({ name: m[2], kind: "variable", line: i + 1, detail: trimmed, container: top ? top.name : "", local: true });
     }
     // Parameters of the function on this line.
-    const fn = /\bfunction\s*\w*\s*\(([^)]*)\)/.exec(line) || /^\s*constructor\s*\(?([^)]*)\)?/.exec(line);
+    // (also `function area int width, int height returns int`, without parentheses)
+    const fn = /\bfunction\s*\w*\s*\(([^)]*)\)/.exec(line) || /^\s*constructor\s*\(?([^)]*)\)?/.exec(line) ||
+      /\bfunction\s+\w+\s+(?!returns\b)([^()=]+?)(?:\s+returns\b.*)?\s*$/.exec(line);
     if (fn && fn[1].trim()) {
       for (const part of fn[1].split(",")) {
         const p = /([A-Za-z_]\w*)\s*(?:=.*)?$/.exec(part.trim());
@@ -476,14 +594,39 @@ function completions(text, pos, env) {
     else if (quotes % 2 && c === "{" && lead[i + 1] !== " ") depth++;
     else if (quotes % 2 && c === "}" && depth) depth--;
   }
-  if (quotes % 2 && depth === 0) return null;
+  if (quotes % 2 && depth === 0) return pathCompletions(line, lead, partial, pos, env);
+
+  // `__page__`, `__window__`, ...: whole-line templates, at the start of a line.
+  const template = /^(\s*)(_|__\w*)$/.exec(line);
+  if (template) {
+    for (const [label, detail, module, body] of TEMPLATES) {
+      const root = module.split(".")[0];
+      const imported = !module || new RegExp("^\\s*import\\s+" + root + "(?:\\.\\*)?\\s*(?:#.*)?$", "m").test(text);
+      options.push({ label, type: "text", detail, info: body.replace(/\$\{([^}]*)\}/g, "$1").replace(/\t/g, "    "), snippet: body, boost: 5,
+        addImport: imported ? null : module + (label === "__server__" && !/^\s*import\s+html\.\*/m.test(text) ? "\nimport html.*" : "") });
+    }
+    return { from: pos - template[2].length, options, validFor: /^_*\w*$/ };
+  }
 
   const importing = /^\s*import(?:\+\+)?\s+([\w.]*)$/.exec(line);
   if (importing) {
     const seen = new Set();
     for (const name of (env && env.modules ? env.modules() : [])) if (!seen.has(name)) { seen.add(name); add(name, "namespace", "project", null, 3); }
-    for (const name of Object.keys(LIBRARY)) if (!seen.has(name)) add(name, "namespace", "library", LIBRARY[name].doc, 1);
+    for (const name of Object.keys(LIBRARY).sort()) if (!seen.has(name)) add(name, "namespace", "library", LIBRARY[name].doc, 1);
     return { from, options, validFor: /^\w*$/ };
+  }
+
+  // Tags qualified by their module after a plain `import html`: <html.h1>, </html.div>.
+  const qualified = /<\/?(html|svg)\.$/.exec(lead);
+  if (qualified && new RegExp("^\\s*import\\s+" + qualified[1] + "\\b", "m").test(text)) {
+    if (qualified[1] === "html") for (const tag of HTML_TAGS) add(tag, "type", "<" + qualified[1] + "." + tag + ">");
+    return { from, options, validFor: /^[\w-]*$/ };
+  }
+  // `</`: the innermost element still open closes first.
+  if (/<\/$/.test(lead)) {
+    const open = innermostOpen(text.slice(0, pos - partial.length - 2));
+    if (open) add(open, "type", "closes <" + open + ">", null, 9, open + ">");
+    if (!/import\s+(?:html|svg)/.test(text)) return options.length ? { from, options, validFor: /^[\w.-]*$/ } : null;
   }
 
   const member = /([A-Za-z_]\w*)\s*\.\s*$/.exec(lead);
@@ -497,7 +640,8 @@ function completions(text, pos, env) {
       return { from, options, validFor: /^\w*$/ };
     }
     if (LIBRARY[moduleName] && (imported || !own.some(s => s.name === base))) {
-      for (const [name, [signature, doc]] of Object.entries(LIBRARY[moduleName].members)) add(name, /^[A-Z_]+$/.test(name) ? "constant" : /^[A-Z]/.test(name) ? "class" : "function", signature, doc, 2);
+      for (const [name, [signature, doc]] of Object.entries(LIBRARY[moduleName].members))
+        add(name, /^[A-Z_]{2,}$/.test(name) ? "constant" : /^[A-Z]/.test(name) || (signature === name && !/^[a-z_]+\(/.test(signature)) ? "class" : "function", signature, doc, 2);
       return { from, options, validFor: /^\w*$/ };
     }
     // this.<member>: the enclosing class; otherwise members of every class in the file, then methods.
@@ -520,8 +664,9 @@ function completions(text, pos, env) {
   }
 
   // A markup tag name.
-  if (/<\/?$/.test(lead) && /import\s+html/.test(text)) {
-    for (const tag of HTML_TAGS) add(tag, "type", "tag");
+  if (/<\/?$/.test(lead) && /import\s+(?:html|svg)/.test(text)) {
+    const wildcard = /^\s*import\s+html\.\*/m.test(text);
+    if (/^\s*import\s+html\b/m.test(text)) for (const tag of HTML_TAGS) add(wildcard ? tag : "html." + tag, "type", "tag");
     for (const s of own) if (s.kind === "component") add(s.name, "class", "component", null, 2);
     return { from, options, validFor: /^[\w-]*$/ };
   }
@@ -549,6 +694,46 @@ function completions(text, pos, env) {
   // A library module that is not imported yet: suggest it, and add the import when chosen.
   for (const name of Object.keys(LIBRARY)) if (!seen.has(name) && name.startsWith(partial) && partial.length >= 2) options.push({ label: name, type: "namespace", detail: "import " + name, info: LIBRARY[name].doc, boost: -2, addImport: name });
   return { from, options, validFor: /^\w*$/ };
+}
+
+/* The innermost element of `text` still open at its end: "div", "html.p", or "". */
+function innermostOpen(text) {
+  const stack = [];
+  const tag = /<(\/?)([A-Za-z][\w.:-]*)((?:[^<>"{}]|"[^"]*"|\{[^{}]*\})*?)(\/?)>/g;
+  let m;
+  while ((m = tag.exec(text))) {
+    const name = m[2];
+    if (m[4] || /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/.test(name.replace(/^html\./, ""))) continue;
+    if (m[1]) { const at = stack.lastIndexOf(name); if (at >= 0) stack.length = at; }
+    else stack.push(name);
+  }
+  return stack.length ? stack[stack.length - 1] : "";
+}
+
+/* Inside a string that looks like a path (after import, or in fs./open/read calls, or with a /):
+ * the project's files and folders relative to the open file. */
+function pathCompletions(line, lead, partial, pos, env) {
+  const quote = lead.lastIndexOf('"');
+  const typed = lead.slice(quote + 1) + partial;
+  const call = lead.slice(0, quote);
+  const pathy = /(?:^\s*import(?:\+\+)?\s*|\b(?:fs\.\w+|open|read|load|confile|run|desktop|serve|export|static|include|file|path)\s*\(?\s*(?:[^,()"]*,\s*)?)$/.test(call) || /[\/]/.test(typed) || /^\.\.?$/.test(typed);
+  if (!pathy || !env || !env.files) return null;
+  const dir = typed.includes("/") ? typed.slice(0, typed.lastIndexOf("/") + 1) : "";
+  const options = [];
+  const seen = new Set();
+  for (const file of env.files()) {
+    if (!file.startsWith(dir)) continue;
+    const rest = file.slice(dir.length);
+    const slash = rest.indexOf("/");
+    const name = slash >= 0 ? rest.slice(0, slash + 1) : rest;
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const folder = slash >= 0;
+    const isImport = /^\s*import/.test(call);
+    if (isImport && !folder && !/\.(fw|fly)$/.test(name)) continue;
+    options.push({ label: name, type: folder ? "namespace" : "text", detail: folder ? "folder" : "file", boost: folder ? 1 : /\.(fw|fly)$/.test(name) ? 2 : 0, retrigger: folder });
+  }
+  return options.length ? { from: pos - (typed.length - dir.length), options, validFor: /^[\w.-]*$/ } : null;
 }
 
 function kindType(kind) {
@@ -638,5 +823,5 @@ function format(text, unit) {
   return out.join("\n") + "\n";
 }
 
-root.FlywheelLang = { mode, OPENS, METHODS, HTML_TAGS, LIBRARY, KEYWORDS, TYPES, BUILTINS, SNIPPETS, symbols, outline, completions, hover, definition, format, stripComment };
+root.FlywheelLang = { mode, OPENS, METHODS, HTML_TAGS, LIBRARY, KEYWORDS, TYPES, BUILTINS, SNIPPETS, TEMPLATES, innermostOpen, symbols, outline, completions, hover, definition, format, stripComment };
 })(typeof self !== "undefined" ? self : this);

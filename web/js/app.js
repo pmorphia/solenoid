@@ -218,7 +218,7 @@ const editorTheme = EditorView.theme({
 });
 
 const C = { language: new Compartment(), tab: new Compartment(), wrap: new Compartment(), numbers: new Compartment(), active: new Compartment(),
-  brackets: new Compartment(), dark: new Compartment(), lint: new Compartment() };
+  brackets: new Compartment(), dark: new Compartment(), lint: new Compartment(), ghost: new Compartment() };
 
 const tabs = [];
 let active = null;
@@ -234,8 +234,64 @@ function editorSettings() {
     active: flag("Editor", "highlight active line") ? highlightActiveLine() : [],
     brackets: flag("Editor", "close brackets") ? closeBrackets() : [],
     dark: EditorView.darkTheme.of(darkTheme),
+    ghost: flag("Editor", "ghost parentheses") ? ghostParentheses : [],
   };
 }
+
+/* Ghost parentheses (Editor > ghost parentheses, off by default): calls written without
+ * parentheses show them dark grey, `print 123` as `print(123)`; they are not in the text.
+ * flywheel.js (vendor/flywheel.js, loaded when first needed) finds the calls. */
+class GhostParen extends CM.view.WidgetType {
+  constructor(text) { super(); this.text = text; }
+  eq(other) { return other.text === this.text; }
+  toDOM() { const span = document.createElement("span"); span.className = "cm-fw-ghost"; span.textContent = this.text; return span; }
+  ignoreEvent() { return false; }
+}
+const ghostOpen = Decoration.replace({ widget: new GhostParen("(") }), ghostOpenAt = Decoration.widget({ widget: new GhostParen("("), side: 1 });
+const ghostClose = Decoration.widget({ widget: new GhostParen(")"), side: 1 });
+let flywheelScript = null;
+function loadFlywheel() {
+  if (typeof Flywheel !== "undefined") return Promise.resolve();
+  return flywheelScript || (flywheelScript = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "vendor/flywheel.js";
+    script.onload = resolve;
+    script.onerror = reject;
+    document.head.appendChild(script);
+  }));
+}
+function ghostDecorations(doc) {
+  if (typeof Flywheel === "undefined" || !Flywheel.bareCalls) return Decoration.none;
+  const text = doc.toString(), ranges = [], calls = Flywheel.bareCalls(text);
+  if (!calls) return null;    // the text does not tokenize yet (an unfinished string or tag): keep what is shown
+  for (const call of calls) {
+    let argument = call.from;
+    while (argument < call.to && (text[argument] === " " || text[argument] === "\t")) argument++;
+    if (text[argument] === "\n" || argument >= call.to) continue;
+    if (argument > call.from) ranges.push(ghostOpen.range(call.from, argument));
+    else ranges.push(ghostOpenAt.range(call.from));
+    ranges.push(ghostClose.range(call.to));
+  }
+  return Decoration.set(ranges, true);
+}
+const ghostParentheses = ViewPlugin.fromClass(class {
+  constructor(v) {
+    this.decorations = Decoration.none;
+    this.timer = 0;
+    loadFlywheel().then(() => this.refresh(v), () => {});
+  }
+  update(u) {
+    if (!u.docChanged) return;
+    this.decorations = this.decorations.map(u.changes);
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.refresh(u.view), 200);
+  }
+  refresh(v) {
+    try { this.decorations = ghostDecorations(v.state.doc) || this.decorations; } catch (e) { this.decorations = Decoration.none; }
+    v.dispatch({});
+  }
+  destroy() { clearTimeout(this.timer); }
+}, { decorations: p => p.decorations });
 
 function lintFor(language) {
   const checked = ["flywheel", "json"].concat(isWeb ? [] : ["python", "javascript"]);
@@ -252,6 +308,7 @@ function extensions(path, language) {
     rectangularSelection(), crosshairCursor(), C.active.of(s.active), CM.search.highlightSelectionMatches(), CM.search.search({ top: true }),
     keymap.of([{ key: "F12", run: v => { goToDefinition(v.state.selection.main.head); return true; } },
       ...closeBracketsKeymap, ...CM.commands.defaultKeymap, ...CM.search.searchKeymap, ...CM.commands.historyKeymap, ...foldKeymap, ...completionKeymap, ...CM.lint.lintKeymap, CM.commands.indentWithTab]),
+    C.ghost.of(language.id === "flywheel" ? s.ghost : []),
     C.tab.of(s.tab), C.wrap.of(s.wrap), C.language.of(support(language)), C.lint.of(lintFor(language)), editorTheme, C.dark.of(s.dark),
     EditorView.updateListener.of(onUpdate),
     EditorView.domEventHandlers({ mousedown(event, v) {
@@ -274,10 +331,11 @@ view = new EditorView({ parent: $("#editor"), state: EditorState.create({ doc: "
 /* Applies a change of settings to every open file. */
 function reconfigureAll() {
   const s = editorSettings();
-  const effects = () => [C.tab.reconfigure(s.tab), C.wrap.reconfigure(s.wrap), C.numbers.reconfigure(s.numbers), C.active.reconfigure(s.active), C.brackets.reconfigure(s.brackets), C.dark.reconfigure(s.dark)];
+  const effects = tab => [C.tab.reconfigure(s.tab), C.wrap.reconfigure(s.wrap), C.numbers.reconfigure(s.numbers), C.active.reconfigure(s.active), C.brackets.reconfigure(s.brackets), C.dark.reconfigure(s.dark),
+    C.ghost.reconfigure(tab.language.id === "flywheel" ? s.ghost : [])];
   for (const tab of tabs) {
-    if (tab === active) view.dispatch({ effects: effects() });
-    else tab.state = tab.state.update({ effects: effects() }).state;
+    if (tab === active) view.dispatch({ effects: effects(tab) });
+    else tab.state = tab.state.update({ effects: effects(tab) }).state;
   }
 }
 
@@ -329,6 +387,12 @@ const flywheelEnv = {
     const names = fileList.filter(f => dirName(f) === dir && /\.(fw|fly)$/.test(f) && f !== (active && active.path)).map(f => baseName(f).replace(/\.(fw|fly)$/, ""));
     return names.concat(packageNames);
   },
+  // Project files relative to the open file's folder (those below it), for path strings.
+  files() {
+    const dir = dirName(active ? active.path : "");
+    const prefix = dir ? dir + "/" : "";
+    return fileList.filter(f => f.startsWith(prefix) && f !== (active && active.path)).map(f => f.slice(prefix.length));
+  },
   moduleSymbols(module) {
     const key = moduleKey(module);
     if (!moduleCache.has(key)) {
@@ -351,18 +415,35 @@ function flywheelSource(context) {
   const result = FL.completions(text, context.pos, flywheelEnv);
   if (!result) return null;
   const before = text.slice(Math.max(0, context.pos - 1), context.pos);
-  if (!context.explicit && result.from === context.pos && !/[.<\/ ]/.test(before)) return null;
+  if (!context.explicit && result.from === context.pos && !/[.<\/ "]/.test(before)) return null;
   if (!context.explicit && before === " " && !/^\s*import(\+\+)?\s+$/.test(context.state.doc.lineAt(context.pos).text.slice(0, context.pos - context.state.doc.lineAt(context.pos).from))) return null;
+  // Where an import line goes: after the last import, or at the top (with a blank line after).
+  const importAt = v => {
+    const lines = v.state.doc.toString().split("\n");
+    let at = 0, offset = 0;
+    lines.forEach((line, i) => { if (/^\s*import\b/.test(line)) at = i + 1; });
+    for (let i = 0; i < at; i++) offset += lines[i].length + 1;
+    return { offset, blank: at === 0 && v.state.doc.length > 0 };
+  };
   const options = result.options.map(o => {
-    if (o.snippet) return snippetCompletion(o.snippet, { label: o.label, detail: o.detail, type: "text", boost: o.boost });
+    if (o.snippet) {
+      const base = snippetCompletion(o.snippet, { label: o.label, detail: o.detail, info: o.info, type: "text", boost: o.boost });
+      if (!o.addImport) return base;
+      return Object.assign({}, base, { apply(v, completion, from, to) {
+        base.apply(v, completion, from, to);
+        const { offset, blank } = importAt(v);
+        v.dispatch({ changes: { from: offset, insert: o.addImport.split("\n").map(m => "import " + m + "\n").join("") + (blank ? "\n" : "") }, userEvent: "input.complete" });
+      } });
+    }
     if (o.addImport) return { label: o.label, detail: o.detail, info: o.info, type: o.type, boost: o.boost, apply(v, completion, from, to) {
-      const lines = v.state.doc.toString().split("\n");
-      let at = 0, offset = 0;
-      lines.forEach((line, i) => { if (/^\s*import\b/.test(line)) at = i + 1; });
-      for (let i = 0; i < at; i++) offset += lines[i].length + 1;
+      const { offset } = importAt(v);
       v.dispatch({ changes: [{ from: offset, insert: "import " + o.addImport + "\n" }, { from, to, insert: o.label }], selection: { anchor: from + o.label.length + ("import " + o.addImport + "\n").length }, userEvent: "input.complete" });
     } };
-    return { label: o.label, detail: o.detail, info: o.info, type: o.type, boost: o.boost };
+    if (o.retrigger) return { label: o.label, detail: o.detail, type: o.type, boost: o.boost, apply(v, completion, from, to) {
+      v.dispatch({ changes: { from, to, insert: o.label }, selection: { anchor: from + o.label.length }, userEvent: "input.complete" });
+      setTimeout(() => CM.autocomplete.startCompletion(v));
+    } };
+    return { label: o.label, detail: o.detail, info: o.info, type: o.type, boost: o.boost, apply: o.apply };
   });
   return { from: result.from, options, validFor: result.validFor };
 }
