@@ -340,7 +340,62 @@ const TEMPLATES = [
 
 const WORD = /^[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*/;
 const DECORATES = /^(?:\.[A-Za-z_]\w*)*(?:\([^()]*\))?[ \t]+(?:[A-Za-z_][\w.]*(?:\([^()]*\))?[ \t]+)*(?:class|function)[ \t]+[A-Za-z_]/;
-const OPENS = /^\s*(?:(?:public|private|protected|static|readonly)\s+)*(?:class|interface|enum|elements|component|try|match|constructor|destructor|catch|finally|else|case|defer\s*$)\b|^\s*(?:(?:public|private)\s+)?struct\s+[A-Za-z_]\w*\s*$|\bdo\s*$|(?:^|[\s=(,\[])match\s+(?!.*\bend\b)\S.*$|^\s*(?:[\w.]+(?:\([^()]*\))?\s+)+class\s+\w+|^\s*(?:[\w.]+(?:\([^()]*\))?\s+)*function\s+[\w]+|\bfunction\s*(?:\([^()]*\))?(?:\s*returns\s+[\w<>\[\], .?]+)?\s*$/;
+const OPENS = /^\s*do\s*$|\belse\s*$|^\s*(?:(?:public|private|protected|static|readonly)\s+)*(?:class|interface|enum|elements|component|try|match|constructor|destructor|catch|finally|else|case|defer\s*$)\b|^\s*(?:(?:public|private)\s+)?struct\s+[A-Za-z_]\w*\s*$|\bdo\s*$|(?:^|[\s=(,\[])match\s+(?!.*\bend\b)\S.*$|^\s*(?:[\w.]+(?:\([^()]*\))?\s+)+class\s+\w+|^\s*(?:[\w.]+(?:\([^()]*\))?\s+)*function\s+[\w]+|\bfunction\s*(?:\([^()]*\))?(?:\s*returns\s+[\w<>\[\], .?]+)?\s*$/;
+
+/* Keywords are read in any case (Flywheel 2.40), but a capitalized spelling that a file uses where
+ * only a name can stand (`class Match`, `const int END = 3`) is a name in that whole file. */
+const VARIANT = /(?<![\w.])[A-Za-z]*[A-Z][A-Za-z]*(?!\w)/g;
+const HARD = new Set(("and as attr break case catch class component const continue defer do elements else end enum extends " +
+  "finally for function if implements import in interface is match not or otherwise return returns super this throw try " +
+  "unless var while true false null").split(" "));
+// keywords only where they are expected: in another case they must be used as one
+const SOFT = new Set("public private protected static readonly reactive computed spawn struct constructor destructor run when with assert".split(" "));
+const VALUE = /^(?:true|false|null|this|super|not|function|attr)$/, NOUN = /^(?:class|component|match|function|interface|enum|elements|case)$/;
+function namedHere(word, before, after) {
+  const low = word.toLowerCase(), value = VALUE.test(low);
+  return (/^\s*(?:public\s+)?import\b/i.test(before) && low !== "as") ||
+    /\b(?:class|struct|interface|enum|function|component|extends|implements)\s+$/i.test(before) ||
+    (!value && /\b(?:returns|as|is)\s+$/i.test(before)) ||
+    /^\s*=(?![=>])/.test(after) ||
+    (!value && (low !== "end" || /\w\s+$/.test(before)) && /^\s*[,)\]]/.test(after)) ||
+    (/^\.[A-Za-z_]/.test(after) && low !== "this" && low !== "super") || /^\?(?!\?)/.test(after) ||
+    (NOUN.test(low) && (/^\[/.test(after) || (low !== "function" && /^\(/.test(after)) ||
+      (low === "component" ? /^\s+[A-Za-z_]\w*\s*[,)]/ : /^\s+[A-Za-z_]\w*\s*(?:=(?!=)|,|\))/).test(after)));
+}
+/* Adds the names a line gives in keyword spellings to `names`, a string such as " Match END ". */
+function lineNames(line, names) {
+  for (const m of line.matchAll(VARIANT)) {
+    const low = m[0].toLowerCase();
+    if ((HARD.has(low) || SOFT.has(low)) && !names.includes(" " + m[0] + " ") && namedHere(m[0], line.slice(0, m.index), line.slice(m.index + m[0].length))) names += m[0] + " ";
+  }
+  return names;
+}
+function fileNames(text) {
+  let names = " ";
+  for (const line of text.split("\n")) names = lineNames(stripComment(line), names);
+  return names;
+}
+/* The keyword that `word` is, in lower case, or "" for a name. */
+function keywordAt(word, after, names) {
+  const low = word.toLowerCase();
+  if (word === low) return KW.has(word) || CO.has(word) ? word : "";
+  if (TY.has(word) || names.includes(" " + word + " ")) return "";
+  if (HARD.has(low)) return low;
+  return SOFT.has(low) && (/^\s+[\w"(\[{]/.test(after) || (/^(?:run|when|constructor|destructor)$/.test(low) && /^\s*(?:[({]|$)/.test(after))) ? low : "";
+}
+/* A line with its keywords in lower case. */
+function plain(line, names) {
+  return line.replace(VARIANT, (word, at) => keywordAt(word, line.slice(at + word.length), names) || word);
+}
+/* Whether the lines after this one (without comment, keywords in lower case) are inside it. A
+ * one-line `{ ... }` body and `x => value` leave nothing open. */
+const bare = line => line.replace(/'(?:\\.|[^'\\])'|"(?:[^"\\]|\\.)*(?:"|$)/g, '""');
+function opensBlock(line) {
+  const code = bare(line).replace(/^\s*\}\s*(?=\S)/, "");
+  if (/\{\s*$/.test(code)) return true;
+  if (/=>/.test(code) || /\}\s*$/.test(code)) return false;
+  return OPENS.test(code.replace(/\s+$/, ""));
+}
 
 function stripComment(line) {
   let quote = false;
@@ -357,12 +412,14 @@ function stripComment(line) {
  * interpolation, `tag` inside a markup tag's attributes, `indent`/`opens` for auto-indent. */
 const mode = {
   name: "flywheel",
-  startState() { return { str: false, interp: 0, tag: false, close: false, indent: 0, opens: false, after: "", prev: "" }; },
+  startState() { return { str: false, interp: 0, tag: false, close: false, indent: 0, opens: false, after: "", prev: "", names: " " }; },
   copyState(s) { return Object.assign({}, s); },
   token(stream, state) {
     if (stream.sol() && !state.str) {
-      const line = stripComment(stream.string);
-      if (line.trim() !== "") { state.indent = stream.indentation(); state.opens = OPENS.test(line.replace(/\s+$/, "")) && !/=>/.test(line); state.head = (/^\s*(\w+)/.exec(line) || [])[1] || ""; state.match = /(?:^|[\s=(,\[])match\s/.test(line) && !/\bend\b/.test(line); }
+      const source = stripComment(stream.string);
+      state.names = lineNames(source, state.names);
+      const line = plain(source, state.names);
+      if (line.trim() !== "") { state.indent = stream.indentation(); state.opens = opensBlock(line); state.head = (/^\s*(\w+)/.exec(line) || [])[1] || ""; state.match = /(?:^|[\s=(,\[])match\s/.test(line) && !/\bend\b/.test(line); }
     }
     if (state.str && state.interp === 0) return stringBody(stream, state);
     if (stream.eatSpace()) return null;
@@ -387,7 +444,9 @@ const mode = {
       if (stream.match(/^[A-Za-z_:][\w:.-]*/)) return "attributeName";
     }
     if (stream.match(WORD)) {
-      const word = stream.current();
+      const text = stream.current(), rest = stream.string.slice(stream.pos);
+      const word = state.prev === "." || (state.prev === "tag" && /[A-Z]/.test(text)) ? text :   // a member, or text in markup
+         keywordAt(text, rest, state.names) || text;
       const after = state.after;
       state.after = word;
       const wasDot = state.prev === ".", wasKeyword = state.prev === "kw";
@@ -397,11 +456,11 @@ const mode = {
       state.decorator = false;
       // Decorators come before `class Name` or `function name` on the same line:
       // `register class Store`, `logged("db") memoize function fib(int n)`.
-      if (!KW.has(word) && !TY.has(word) && DECORATES.test(stream.string.slice(stream.pos))) { state.decorator = true; return "macroName"; }
+      if (!KW.has(word) && !CO.has(word) && !TY.has(word) && DECORATES.test(stream.string.slice(stream.pos))) { state.decorator = true; return "macroName"; }
       if (after === "function" || after === "class" || after === "interface" || after === "enum" || after === "error" || after === "component" || (after === "struct" && wasKeyword))
         return after === "function" ? "variableName.function.definition" : "typeName.definition";
       // `struct Name` alone on its line declares a value type; elsewhere `struct` is a name.
-      if (word === "struct" && state.head === "struct" && stream.match(/^\s+[A-Za-z_]\w*\s*(?:#.*)?$/, false)) { state.prev = "kw"; return "keyword"; }
+      if (word === "struct" && state.head === "struct" && stream.match(/^\s+[A-Za-z_]\w*\s*(?:#.*|\{.*)?$/, false)) { state.prev = "kw"; return "keyword"; }
       // `x is Dog`, and constraints such as `<T is comparable>`, name a type.
       if (after === "is" && !KW.has(word) && !CO.has(word)) return "typeName";
       if (KW.has(word)) { state.prev = "kw"; return word === "this" || word === "super" ? "self" : "keyword"; }
@@ -426,14 +485,14 @@ const mode = {
     if (state.str) return null;
     const unit = cx.unit;
     let depth = state.indent + (state.opens ? unit : 0);
-    const closing = /^\s*(end|else|catch|finally|case)\b/.exec(textAfter);
+    const closing = /^\s*(?:(end|else|catch|finally|case)\b|\})/.exec(plain(textAfter, state.names));
     if (closing && !(closing[1] === "case" && state.match)) depth -= unit;
     return Math.max(0, depth);
   },
   languageData: {
     commentTokens: { line: "#" },
     closeBrackets: { brackets: ["(", "[", "{", '"'] },
-    indentOnInput: /^\s*(?:end|else|catch|finally|case)$/,
+    indentOnInput: /^\s*(?:end|else|catch|finally|case|\})$/i,
     wordChars: "_",
   },
 };
@@ -477,13 +536,13 @@ function symbols(text) {
 }
 function scan(text) {
   const out = [];
-  const lines = text.split("\n");
+  const lines = text.split("\n"), names = fileNames(text);
   const stack = [];   // { indent, name, kind }
   let comment = [];
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
-    const line = stripComment(raw);
-    const trimmed = line.trim();
+    const source = stripComment(raw), line = plain(source, names);
+    const trimmed = source.trim();
     if (trimmed === "") { if (raw.trim().startsWith("#")) comment.push(raw.trim().replace(/^#\s?/, "")); else comment = []; continue; }
     const indent = /^\s*/.exec(line)[0].length;
     while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
@@ -515,7 +574,7 @@ function scan(text) {
     // Parameters of the function on this line.
     // (also `function area int width, int height returns int`, without parentheses)
     const fn = /\bfunction\s*\w*\s*\(([^)]*)\)/.exec(line) || /^\s*constructor\s*\(?([^)]*)\)?/.exec(line) ||
-      /\bfunction\s+\w+\s+(?!returns\b)([^()=]+?)(?:\s+returns\b.*)?\s*$/.exec(line);
+      /\bfunction\s+\w+\s+(?!returns\b)([^(){}=]+?)(?:\s+returns\b.*|\s*\{.*)?\s*$/.exec(line);
     if (fn && fn[1].trim()) {
       for (const part of fn[1].split(",")) {
         const p = /([A-Za-z_]\w*)\s*(?:=.*)?$/.exec(part.trim());
@@ -791,37 +850,83 @@ function definition(text, pos) {
   return { line: found.line };
 }
 
-/* Re-indents Flywheel code by block structure (what `flywheel --format` does), for the web build. */
+/* Re-indents Flywheel code by block structure (what `flywheel --format` does), for the web build.
+ * The stack holds what is open: "block" (up to `end`), "match", "case" (in a match, up to the next
+ * case), and "{" / "match{" (up to `}`). */
 function format(text, unit) {
   unit = unit || "    ";
-  const stack = [];
+  const stack = [], names = fileNames(text), out = [];
   let inString = false;
-  const out = [];
+  let closed = false;   // the line before ended an `if` that needs no `end`: an `else` may continue it
   const top = () => stack[stack.length - 1];
-  for (const raw of text.replace(/\s+$/, "").split("\n")) {
+  const braces = code => { let n = 0; for (const c of code) n += c === "{" ? 1 : c === "}" ? -1 : 0; return n; };
+  const lines = text.replace(/\s+$/, "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
     if (inString) { out.push(raw); if ((raw.match(/(?<!\\)"/g) || []).length % 2) inString = false; continue; }
     const line = raw.trim();
-    const code = stripComment(line).trim();
+    const full = plain(stripComment(line), names).trim();
     if (line === "") { out.push(""); continue; }
-    let here = stack.length;
-    if (/^end\b/.test(code)) {
+    if (full === "") { out.push(unit.repeat(stack.length) + line); continue; }
+    let code = bare(full), here, wasClosed = closed;
+    closed = false;
+    if (code[0] === "}") {
+      if (top() === "case") stack.pop();
+      stack.pop();
+      code = code.slice(1).trim();
+      wasClosed = true;
+      closed = code === "";
+    }
+    here = stack.length;
+    // `else` with an `if` on the next line is `else if`, which that line opens
+    const chain = /^else$/.test(code) && /^\s*(?:if|unless)\b/i.test(lines.slice(i + 1).find(l => l.trim() !== "") || "");
+    const brace = braces(code) > 0, opens = !chain && (opensBlock(code) || brace);
+    const clause = (/^(?:end|case|else|catch|finally)\b/.exec(code) || [""])[0];
+    if (clause === "end") {
       if (top() === "case") stack.pop();
       stack.pop();
       here = stack.length;
-    } else if (/^case\b/.test(code) || (/^else\b/.test(code) && (top() === "case" || top() === "match"))) {
+    } else if (clause === "case" || (clause === "else" && /^(?:case|match)/.test(top() || "") && !(wasClosed && top() === "case"))) {
       if (top() === "case") stack.pop();
       here = stack.length;
-      stack.push("case");
-    } else if (/^(else|catch|finally)\b/.test(code)) {
-      here = Math.max(0, stack.length - 1);
-    } else if (OPENS.test(code) && !/=>/.test(code)) {
-      stack.push(/(?:^|[\s=(,\[])match\s/.test(code) ? "match" : "block");
-    }
+      if (brace) stack.push("{"); else if (opens) stack.push("case");
+    } else if (clause) {
+      // after `}` or `run f()` the clause continues that statement, unless it is an `else do` inside
+      // a block, which is that block's
+      if (!wasClosed || (raw.trim()[0] !== "}" && top() === "block" && clause === "else" && !brace && (opens || chain))) { here = Math.max(0, here - 1); stack.pop(); }
+      if (brace) stack.push("{"); else if (opens) stack.push("block"); else closed = !chain;
+    } else if (opens) {
+      const match = /(?:^|[\s=(,\[])match\s/.test(code);
+      if (/^(?:\{|do)$/.test(code) && !wasClosed && /^(?:block|match|case)$/.test(top() || "") && headerOnly(out)) {
+        here = stack.length - 1;
+        if (brace) stack[here] = stack[here] === "match" ? "match{" : "{";
+      } else stack.push(brace ? (match ? "match{" : "{") : match ? "match" : "block");
+    } else closed = /^(?:if|unless|when)\b/.test(code) && (/\}$/.test(code) || /\brun\b/.test(code));
+    for (let n = braces(code); n < 0 && /\{$/.test(top() || ""); n++) stack.pop();   // `"last": 1}`
+    if (/^\s*run\s*$/.test(out[out.length - 1] || "")) here++;                       // the call, on its own line
     out.push(unit.repeat(here) + line);
-    if ((code.match(/(?<!\\)"/g) || []).length % 2) inString = true;
+    if ((stripComment(line).match(/(?<!\\)"/g) || []).length % 2) inString = true;
   }
   return out.join("\n") + "\n";
+  // `class A` with its `{` on the next line
+  function headerOnly(lines) { const last = lines.filter(l => l.trim() !== "").pop() || ""; return opensBlock(plain(stripComment(last), names)) && !/\bdo\s*$/i.test(last); }
+}
+/* Whether a console input still has a block or bracket open. */
+function unfinished(code) {
+  const names = fileNames(code);
+  let depth = 0, brackets = 0, last = "";
+  for (const raw of code.split("\n")) {
+    const line = bare(plain(stripComment(raw), names)).trim();
+    if (!line) continue;
+    if (line[0] === "{" && depth > 0 && opensBlock(last) && !/\bdo$/.test(last)) depth--;   // the body of `class A`, on its own line
+    for (const c of line) { if ("([{".includes(c)) brackets++; else if (")]}".includes(c)) brackets--; }
+    if (/^end\b/.test(line)) depth--;
+    else if (/^(?:\}\s*)?else$/.test(line) && depth === 0) depth++;
+    else if (opensBlock(line) && !/\{$/.test(line) && !/^(?:\}\s*)?(?:else|catch|finally|case)\b/.test(line)) depth++;
+    last = line;
+  }
+  return depth > 0 || brackets > 0 || (/^(?:if|unless|while|for|when)\b/.test(last) && !/\b(?:do|run)\b|[{}]/.test(last));
 }
 
-root.FlywheelLang = { mode, OPENS, METHODS, HTML_TAGS, LIBRARY, KEYWORDS, TYPES, BUILTINS, SNIPPETS, TEMPLATES, innermostOpen, symbols, outline, completions, hover, definition, format, stripComment };
+root.FlywheelLang = { mode, OPENS, METHODS, HTML_TAGS, LIBRARY, KEYWORDS, TYPES, BUILTINS, SNIPPETS, TEMPLATES, innermostOpen, symbols, outline, completions, hover, definition, format, unfinished, opensBlock, stripComment };
 })(typeof self !== "undefined" ? self : this);

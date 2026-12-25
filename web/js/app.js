@@ -1667,22 +1667,10 @@ const consoleHistory = [];
 let consoleAt = 0, consoleSource = "", consoleBusy = false;
 $("#console-mode").hidden = true;
 
-function unfinished(code) {
-  let depth = 0, brackets = 0;
-  for (const raw of code.split("\n")) {
-    const line = FL.stripComment(raw).trim();
-    if (!line) continue;
-    for (const c of line.replace(/"(?:[^"\\]|\\.)*"/g, "")) { if ("([{".includes(c)) brackets++; else if (")]}".includes(c)) brackets--; }
-    if (/^end\b/.test(line)) depth--;
-    else if (FL.OPENS.test(line) && !/=>/.test(line) && !/^(else|catch|finally|case)\b/.test(line)) depth++;
-  }
-  return depth > 0 || brackets > 0;
-}
-
 async function consoleSubmit(v) {
   const code = v.state.doc.toString();
   if (!code.trim() || consoleBusy) return true;
-  if (unfinished(code)) return false;
+  if (FL.unfinished(code)) return false;
   const box = $("#console-log");
   consoleHistory.push(code);
   consoleAt = consoleHistory.length;

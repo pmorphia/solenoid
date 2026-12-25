@@ -17,7 +17,7 @@
 "use strict";
 // This interpreter's version, and the Flywheel version whose semantics it follows
 // (the __version__ and __flywheel__ built-in names).
-const VERSION_NUMBER = "2.17", LANGUAGE_VERSION = "2.35";
+const VERSION_NUMBER = "2.18", LANGUAGE_VERSION = "2.40";
 
 /* =========================================================================================
  * errors and control signals
@@ -45,6 +45,9 @@ const ERROR_TYPES = ["Error", "RuntimeError", "FileError", "InputError", "Proces
 const KEYWORDS = new Set(("if else while do for in end break continue return try catch finally throw and or not " +
   "var const function returns class component interface enum extends implements match case import as is this " +
   "attr super null true false defer readonly elements which unless otherwise").split(" "));
+// words that are keywords only where one is expected
+const SOFT_WORDS = new Set(("run when with spawn assert reactive computed struct error unitns unit unitconv constructor " +
+  "destructor operator public private protected static void component").split(" "));
 const OPS = ["..<", "//=", "**=", "..", "//", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "=>", "??",
   ".=", "**", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "?", "@", "\\"];
 // a line ending in one of these continues onto the next line
@@ -67,7 +70,9 @@ class Source {
     // `void component Icon = ...` makes <Icon> a void tag (no `/>` or closing tag). Markup is
     // delimited while lexing, before declarations are parsed, so the names come from a scan.
     this.voids = new Set();
-    for (const m of text.matchAll(/(?<![A-Za-z0-9_])void[ \t]+component[ \t]+([A-Za-z_][A-Za-z0-9_]*)/g)) this.voids.add(m[1]);
+    for (const m of text.matchAll(/(?<![A-Za-z0-9_])void[ \t]+component[ \t]+([A-Za-z_][A-Za-z0-9_]*)/gi)) this.voids.add(m[1]);
+    this.names = new Set();     // capitalized spellings of keywords that are names here: see keywordNames
+    this.variants = false;      // a keyword was written with capitals
     this.lineStarts = [0];
     for (let i = 0; i < text.length; i++) if (text[i] === "\n") this.lineStarts.push(i + 1);
   }
@@ -95,7 +100,6 @@ function tokenize(S, start, stop) {
     if (c === "#") { while (i < src.length && src[i] !== "\n") i++; continue; }
     if (c === "\n") {
       const lt = last();
-      if (stop) { i++; spaceBefore = true; continue; }
       if (lt && lt.t !== "nl") {
         const v = lt.t === "op" || lt.t === "kw" ? lt.v : null;
         const starAfterDot = v === "*" && toks.length > 1 && toks[toks.length - 2].v === ".";
@@ -120,8 +124,17 @@ function tokenize(S, start, stop) {
     }
     if (isIdStart(c)) {
       let j = i + 1; while (j < src.length && isIdChar(src[j])) j++;
-      const w = src.slice(i, j);
-      push(KEYWORDS.has(w) ? "kw" : "id", w, i, j); i = j; continue;
+      const w = src.slice(i, j), low = w.toLowerCase(), lt = last();
+      if (w === low) push(KEYWORDS.has(w) ? "kw" : "id", w, i, j);
+      else {
+        // keywords are read in any case; a member keeps its spelling (`Key.End`)
+        const known = KEYWORDS.has(low);
+        if (known || SOFT_WORDS.has(low)) S.variants = true;
+        if (known && !S.names.has(w) && !(lt && lt.t === "op" && lt.v === ".")) push("kw", low, i, j);
+        else push("id", w, i, j);
+        last().w = w;
+      }
+      i = j; continue;
     }
     if (/[0-9]/.test(c)) {
       const j = lexNumber(S, i);
@@ -130,7 +143,7 @@ function tokenize(S, start, stop) {
       if (isIdStart(src[i] || "")) {
         let k = i + 1; while (k < src.length && isIdChar(src[k])) k++;
         const w = src.slice(i, k);
-        if (!KEYWORDS.has(w) && !/^(returns|with)$/.test(w)) { last().unit = w; last().e = k; i = k; }
+        if ((!KEYWORDS.has(w.toLowerCase()) || S.names.has(w)) && !/^(returns|with)$/i.test(w)) { last().unit = w; last().e = k; i = k; }
       }
       continue;
     }
@@ -140,9 +153,9 @@ function tokenize(S, start, stop) {
     // statement) are increments; elsewhere `--` stays two minus signs (`a--b`)
     if ((c === "+" || c === "-") && src[i + 1] === c) {
       const after = i + 2 < src.length ? src[i + 2] : "\n", lt = last();
-      const ends = /[ \t\r\n;#]/.test(after);
+      const ends = /[ \t\r\n;#}]/.test(after);
       const postfix = lt && !spaceBefore && ends && (lt.t === "id" || (lt.t === "op" && (lt.v === ")" || lt.v === "]")));
-      const prefix = (!lt || lt.t === "nl" || (lt.t === "kw" && (lt.v === "do" || lt.v === "else"))) && isIdStart(after);
+      const prefix = (!lt || lt.t === "nl" || (lt.t === "kw" && (lt.v === "do" || lt.v === "else")) || (lt.t === "op" && lt.v === "{")) && isIdStart(after);
       if (postfix || prefix) { push("op", c + c, i, i + 2); i += 2; continue; }
     }
     let op = null;
@@ -158,6 +171,49 @@ function tokenize(S, start, stop) {
   if (stop) throw S.err("unterminated expression", start);
   push("nl", "\n", i, i); push("eof", "", i, i);
   return { toks, end: i };
+}
+
+// Keywords are read in any case, but a program may have names that differ from a keyword only in
+// case (`class Match`, `const int END = 3`). A capitalized spelling that stands anywhere in the file
+// where only a name can (declared, imported, after `returns` or `extends`, before `=`, ...) is that
+// name in the whole file. Follows keywordNames in the compiler's src/frontend.cpp.
+const NAME_AFTER = new Set("class struct interface enum function component extends implements".split(" "));
+const TYPE_AFTER = new Set(["returns", "as", "is"]);
+const VALUE_WORDS = new Set("true false null this super not void function weak attr".split(" "));
+const NOUN_WORDS = new Set("class component match function interface enum elements case".split(" "));
+function keywordNames(toks) {
+  const names = new Set();
+  const word = t => t && (t.t === "id" || t.t === "kw") ? t.v.toLowerCase() : null;
+  let importing = false, depth = 0;
+  for (let i = 0; i + 1 < toks.length; i++) {
+    const t = toks[i], before = toks[i - 1], low = word(t);
+    if (t.t === "op" && "([{".includes(t.v)) depth++;
+    else if (t.t === "op" && ")]}".includes(t.v)) depth--;
+    if (t.t === "nl" || (t.t === "op" && t.v === ";")) importing = importing && depth > 0;
+    if (low === null) continue;
+    if (low === "import" && (!before || before.t === "nl" || word(before) === "public")) { importing = true; continue; }
+    if (!t.w || !(KEYWORDS.has(low) || SOFT_WORDS.has(low))) continue;
+    if (before && before.t === "op" && before.v === "." && !importing) continue;
+    const next = toks[i + 1], op = (n, v) => toks[i + n] && toks[i + n].t === "op" && toks[i + n].v === v;
+    const value = VALUE_WORDS.has(low), isWord = x => x && word(x) !== null;
+    if ((importing && low !== "as") || (isWord(before) && (NAME_AFTER.has(word(before)) || (!value && TYPE_AFTER.has(word(before))))) || op(1, "=") ||
+        // `end)` closes a function in an argument list; `int END)` is a parameter
+        (!value && (low !== "end" || isWord(before)) && (op(1, ",") || op(1, ")") || op(1, "]"))) ||
+        (op(1, ".") && !next.sp && low !== "this" && low !== "super" && isWord(toks[i + 2]) && !toks[i + 2].sp) ||
+        (op(1, "?") && !next.sp) ||
+        (NOUN_WORDS.has(low) && ((op(1, "[") && !next.sp) ||
+          (isWord(next) && ((op(2, "=") && low !== "component") || op(2, ",") || op(2, ")"))))))
+      names.add(t.w);
+  }
+  return names;
+}
+function tokenizeSource(S) {
+  let { toks } = tokenize(S, 0, false);
+  if (S.variants) {
+    S.names = keywordNames(toks);
+    if (S.names.size) toks = tokenize(S, 0, false).toks;
+  }
+  return toks;
 }
 
 function lexNumber(S, i) {
@@ -222,7 +278,7 @@ function interpolation(S, j) {     // at "{"
     if (close < 0) throw S.err("unterminated interpolation", j);
     spec = S.text.slice(end + 1, close); end = close;
   }
-  if (!r.toks.length) throw S.err("empty interpolation", j);
+  if (!r.toks.some(t => t.t !== "nl")) throw S.err("empty interpolation", j);
   r.toks.push({ t: "eof", v: "", s: end, e: end });
   return { part: { toks: r.toks, spec, off: j }, end: end + 1 };
 }
@@ -505,12 +561,18 @@ class Parser {
     throw this.err(`expected a name, got ${this.desc(tk)}`, tk);
   }
   line(tk) { return this.S.pos((tk || this.peek()).s).line; }
-  eol() { return this.is("nl") || this.is("eof") || this.op(";"); }
+  // the end of a statement: a line end, `;`, or the `}` closing the block it is in
+  eol(o) { return this.is("nl", undefined, o) || this.is("eof", undefined, o) || this.op(";", o) || this.op("}", o); }
+  // a soft keyword, in any case unless the program has a name spelled that way
+  soft(v, o) {
+    const t = this.peek(o);
+    return t.t === "id" && (t.v === v || (t.w !== undefined && t.v.toLowerCase() === v && !this.S.names.has(t.v)));
+  }
+  softAny(words, o) { return words.some(w => this.soft(w, o)); }
   sameLine(a, b) { return this.line(this.peek(a)) === this.line(this.peek(b)); }
   // public / private / protected / static are soft keywords before a declaration on the same line
   modifierAhead() {
-    const t = this.peek();
-    return t.t === "id" && /^(public|private|protected|static)$/.test(t.v) &&
+    return this.softAny(["public", "private", "protected", "static"]) &&
       (this.is("id", undefined, 1) || this.is("kw", undefined, 1)) && this.sameLine(0, 1) && !this.op("=", 1);
   }
   // decorators before `function name` / `class name` on the same line: memoize function f
@@ -534,11 +596,11 @@ class Parser {
     }
     return out;
   }
-  eol1() { const t = this.peek(1); return t.t === "nl" || t.t === "eof" || (t.t === "op" && t.v === ";"); }
+  eol1() { return this.eol(1); }
   endStmt() {
     if (this.op(";")) { this.next(); return; }
     if (this.is("nl")) { this.next(); return; }
-    if (this.is("eof") || this.kw("end") || this.kw("else") || this.kw("catch") || this.kw("finally") || this.kw("case")) return;
+    if (this.is("eof") || this.op("}") || this.kw("end") || this.kw("else") || this.kw("catch") || this.kw("finally") || this.kw("case")) return;
     throw this.err(`expected end of statement, got ${this.desc(this.peek())}`);
   }
   withNL(n, f) { const s = this.skipNL; this.skipNL = n; try { return f(); } finally { this.skipNL = s; } }
@@ -576,20 +638,107 @@ class Parser {
 
   /* ---------------- program / blocks */
   program() {
-    const body = this.block(["eof"]);
+    return this.block(["eof"]);
+  }
+  // `takesElse`, `takesCatch`: the statement the block is in, not ended by `}`, can still take an
+  // `else` or a `catch`
+  block(enders, takesElse = false, takesCatch = false) {
+    const out = [], elses = this.elseOpen, catches = this.catchOpen, top = enders.includes("eof");
+    this.elseOpen = takesElse; this.catchOpen = takesCatch;
+    try {
+      for (;;) {
+        this.skipLines();
+        const tk = this.peek();
+        if (tk.t === "eof" && !top) throw this.err(`expected '${enders.includes("}") ? "}" : "end"}', got end of file`);
+        if (tk.t === "eof" || (this.op("}") && !top)) return out;
+        if (tk.t === "kw" && enders.includes(tk.v)) return out;
+        out.push(this.statement());
+        // static field initializers and decorator applications follow their declaration
+        if (this.pending && this.pending.length) { out.push(...this.pending); this.pending = []; }
+      }
+    } finally { this.elseOpen = elses; this.catchOpen = catches; }
+  }
+  skipLines() { while (this.is("nl") || this.op(";")) this.next(); }
+  // Moves past line ends to the `do`, `run`, or `{` that starts a body, when one follows.
+  toBody() {
+    const save = this.p;
+    this.skipLines();
+    if (this.kw("do") || this.soft("run") || this.op("{")) return true;
+    this.p = save; return false;
+  }
+  // A block's body starts, after its header: with `{`, on this line or a later one (true), or with
+  // the end of the line, up to `end`. closeBody ends either.
+  openBody() {
+    const save = this.p;
+    this.skipLines();
+    if (this.accept("op", "{")) return true;
+    this.p = save;
+    if (!this.accept("op", ";")) this.expect("nl");
+    return false;
+  }
+  closeBody(braces) { if (braces) this.expect("op", "}"); else this.expect("kw", "end"); }
+  // The statements of a function, a deferred block, ...: braces, or lines up to `end`.
+  wholeBlock() {
+    return this.withNL(0, () => {
+      const braces = this.openBody(), body = this.block([braces ? "}" : "end"]);
+      this.closeBody(braces);
+      return body;
+    });
+  }
+  // The body after `do` (up to `end` or a clause such as `else`, which the caller reads) or in
+  // braces, closing brace included: [statements, whether it was in braces].
+  doBody(enders, takesElse) {
+    this.toBody();
+    if (this.accept("op", "{")) { const body = this.block(["}"]); this.expect("op", "}"); return [body, true]; }
+    this.expect("kw", "do");
+    return [this.block(enders, takesElse), false];
+  }
+  // `run call`, `do ... end`, or braces, and the end of the statement.
+  wholeBody() {
+    this.toBody();
+    let body;
+    if (this.runs()) body = this.runBody();
+    else { let closed; [body, closed] = this.doBody(["end"]); if (!closed) this.expect("kw", "end"); }
+    this.endStmt();
     return body;
   }
-  block(enders) {
-    const out = [];
-    for (;;) {
-      while (this.is("nl") || this.op(";")) this.next();
-      const tk = this.peek();
-      if (tk.t === "eof" && !enders.includes("eof")) throw this.err("expected 'end', got end of file");
-      if ((tk.t === "kw" || tk.t === "eof") && enders.includes(tk.t === "eof" ? "eof" : tk.v)) return out;
-      out.push(this.statement());
-      // static field initializers and decorator applications follow their declaration
-      if (this.pending && this.pending.length) { out.push(...this.pending); this.pending = []; }
+  // The body after a condition: [statements, whether it needs no `end`].
+  conditionBody() {
+    this.toBody();
+    return this.runs() ? [this.runBody(), true] : this.doBody(["else", "end"], true);
+  }
+  // The last body, after `else`. With nothing else on its line, `else` needs no `do`.
+  elseBody() {
+    const bare = this.is("nl");
+    this.skipLines();
+    if (!bare || this.kw("do") || this.soft("run") || this.op("{")) return this.wholeBody();
+    const body = this.block(["end"]);
+    this.expect("kw", "end"); this.endStmt();
+    return body;
+  }
+  // Whether the `else` after a body that needs no `end` (`run call` or braces) belongs to its
+  // statement; takes the `else` if so. It may stand on a later line. There, inside an `if ... do`
+  // that can still take one, an `else` that opens with `do` is that outer statement's.
+  elseFollows(chain) {
+    const save = this.p;
+    this.skipLines();
+    const sameLine = this.p === save;
+    if (this.accept("kw", "else")) {
+      const after = this.p;
+      this.skipLines();
+      const conditional = this.kw("if") || this.kw("unless");
+      let opensDo = false;
+      if (this.elseOpen && !sameLine) {
+        try {
+          if (conditional) { this.next(); this.skipLines(); this.expr(); }
+          this.toBody();
+          opensDo = !this.soft("run") && !this.op("{");   // `do`, or lines after a bare `else`
+        } catch (e) { if (!(e instanceof CompileError)) throw e; opensDo = true; }
+      }
+      this.p = after;
+      if (!opensDo && (chain || !conditional)) return true;
     }
+    this.p = save; return false;
   }
 
   /* ---------------- types */
@@ -684,15 +833,15 @@ class Parser {
   statementInner() {
     const tk = this.peek();
     if (this.modifierAhead()) {
-      if (/^(protected|static)$/.test(tk.v)) throw this.err(`'${tk.v}' applies to class members`);
+      if (/^(protected|static)$/i.test(tk.v)) throw this.err(`'${tk.v.toLowerCase()}' applies to class members`);
       this.next();
       const st = this.statementInner();
       // a private declaration is hidden from importing modules
-      if (st && tk.v === "private") st.private = true;
+      if (st && tk.v.toLowerCase() === "private") st.private = true;
       return st;
     }
     // `void component Name = ...`: `void` is a soft keyword before `component`
-    if (tk.t === "id" && tk.v === "void" && this.is("kw", "component", 1)) { this.next(); return this.compDecl(true); }
+    if (tk.t === "id" && tk.v.toLowerCase() === "void" && this.is("kw", "component", 1)) { this.next(); return this.compDecl(true); }
     const decos = this.decorators();
     if (decos.length) {
       if (this.kw("function")) {
@@ -710,7 +859,7 @@ class Parser {
       return c;
     }
     // `struct Name` on its own line: a value type (`struct` is a soft keyword)
-    if (tk.t === "id" && tk.v === "struct" && this.is("id", undefined, 1) && (this.is("nl", undefined, 2) || this.is("eof", undefined, 2))) {
+    if (this.soft("struct") && this.is("id", undefined, 1) && (this.is("nl", undefined, 2) || this.is("eof", undefined, 2) || this.op("{", 2))) {
       const c = this.classDecl(); c.isStruct = true; return c;
     }
     if (tk.t === "kw") {
@@ -723,7 +872,12 @@ class Parser {
         case "interface": return this.ifaceDecl();
         case "enum": return this.enumDecl();
         case "component": return this.compDecl();
-        case "elements": { this.next(); while (!this.kw("end")) { if (this.is("eof")) throw this.err("expected 'end'"); this.next(); } this.next(); return { k: "Nop" }; }
+        case "elements": {
+          this.next(); this.name();
+          const braces = this.openBody();
+          while (!this.kw("end") && !this.op("}")) { if (this.is("eof")) throw this.err(`expected '${braces ? "}" : "end"}'`); this.next(); }
+          this.closeBody(braces); return { k: "Nop" };
+        }
         case "var": case "const": return this.varDecl();
         case "if": case "unless": return this.ifStmt();
         case "while": return this.whileStmt();
@@ -741,7 +895,7 @@ class Parser {
           this.next();
           const value = this.expr();
           // throw "Name" with "message", throw ErrorType with "message"
-          if (this.is("id", "with")) {
+          if (this.soft("with")) {
             this.next();
             if (this.eol() || this.kw("end")) throw this.err("'with' expects a message, such as throw BadInput with \"the input is bad\"");
             const msg = this.expr();
@@ -753,17 +907,17 @@ class Parser {
         case "defer": {
           this.next();
           // `defer when condition do ... end`: a deferred when, checked between statements
-          if (this.is("id", "when")) {
+          if (this.soft("when")) {
             const save = this.p, st = this.statement();
             if (st && st.k === "When") { st.deferred = true; return st; }
             this.p = save;
           }
-          if (this.is("nl")) { this.next(); const body = this.block(["end"]); this.expect("kw", "end"); this.endStmt(); return { k: "Defer", body }; }
+          if (this.is("nl") || this.op("{")) { const body = this.wholeBlock(); this.endStmt(); return { k: "Defer", body }; }
           const st = this.statement(); return { k: "Defer", body: [st] };
         }
       }
     }
-    if (tk.t === "id" && tk.v === "unitns" && this.is("id", undefined, 1)) {
+    if (this.soft("unitns") && this.is("id", undefined, 1)) {
       const t2 = this.peek(2);
       if (t2.t === "nl" || t2.t === "eof" || (t2.t === "op" && t2.v === ";") || (t2.t === "kw" && t2.v === "for")) {
         this.next(); const name = this.name();
@@ -771,7 +925,7 @@ class Parser {
         this.endStmt(); return { k: "UnitNs", name };
       }
     }
-    if (tk.t === "id" && tk.v === "unit" && this.is("id", undefined, 1) && this.op(".", 2) && this.is("id", undefined, 3) && this.op("=", 4)) {
+    if (this.soft("unit") && this.is("id", undefined, 1) && this.op(".", 2) && this.is("id", undefined, 3) && this.op("=", 4)) {
       this.next(); const ns = this.name(); this.next(); const unit = this.name(); this.next();
       const number = () => {
         const n = this.next();
@@ -782,7 +936,7 @@ class Parser {
       if (this.accept("op", "/")) factor += "/" + number();
       this.endStmt(); return { k: "UnitDecl", ns, unit, factor };
     }
-    if (tk.t === "id" && tk.v === "unitconv" && this.is("num", undefined, 1)) {
+    if (this.soft("unitconv") && this.is("num", undefined, 1)) {
       this.next();
       const quantity = () => {
         const n = this.next();
@@ -806,25 +960,25 @@ class Parser {
       this.endStmt(); return { k: "UnitConv", a, op, b, c, line: this.line(tk) };
     }
     // `when condition do ... [else do ...] end` and `when condition run call [else run call]`
-    if (tk.t === "id" && tk.v === "when" && !this.eol1() && !(this.is("op", undefined, 1) && /^(=|\.|\(|\[|,|\+=|-=|\*=|\/=|\/\/=|%=)$/.test(this.peek(1).v))) {
+    if (this.soft("when") && !this.is("eof", undefined, 1) && !this.op(";", 1) && !this.op("}", 1) && !(this.is("op", undefined, 1) && /^(=|\.|\(|\[|,|\+=|-=|\*=|\/=|\/\/=|%=)$/.test(this.peek(1).v))) {
       const st = this.whenStmt();
       if (st) return st;
     }
     // `reactive` and `computed` before a declaration: reactive int score = 0, computed bool won = score > 9
-    if (tk.t === "id" && (tk.v === "reactive" || tk.v === "computed") && (this.is("kw", undefined, 1) || this.is("id", undefined, 1)) && this.sameLine(0, 1)) {
-      const save = this.p;
+    if (this.softAny(["reactive", "computed"]) && (this.is("kw", undefined, 1) || this.is("id", undefined, 1)) && this.sameLine(0, 1)) {
+      const save = this.p, kind = tk.v.toLowerCase();
       this.next();
-      if (this.kw("const")) throw this.err(`'${tk.v}' declarations cannot be const`);
+      if (this.kw("const")) throw this.err(`'${kind}' declarations cannot be const`);
       let st = null;
       try { st = this.statementInner(); } catch (e) { if (!(e instanceof CompileError) || e.fatal) throw e; }
       if (st && st.k === "Var") {
-        if (tk.v === "computed" && !st.value) throw this.err("a computed value needs an expression: computed T name = expression", tk);
-        st[tk.v] = true;
+        if (kind === "computed" && !st.value) throw this.err("a computed value needs an expression: computed T name = expression", tk);
+        st[kind] = true;
         return st;
       }
       this.p = save;
     }
-    if (tk.t === "id" && tk.v === "assert" && !this.is("op", "=", 1) && !this.is("op", ".", 1) && !this.eol1()) return this.assertStmt();
+    if (this.soft("assert") && !this.is("op", "=", 1) && !this.is("op", ".", 1) && !this.eol1()) return this.assertStmt();
     // typed declaration: Type name [= value]
     if (tk.t === "id" || this.op("(") || this.op("[") || (tk.t === "kw" && tk.v === "function")) {
       const save = this.p;
@@ -939,7 +1093,9 @@ class Parser {
   }
   funcHeader(inClass) {
     const kwTk = this.expect("kw", "function");
+    const operator = this.soft("operator");
     let name = this.name();
+    if (operator) name = "operator";
     if (inClass && name === "init") throw this.err("constructors are declared with constructor(...) ... end, not function init", kwTk);
     if (name === "operator") {
       if (this.op("[")) { this.next(); this.expect("op", "]"); name = "operator []"; if (this.op("=") && !this.peek().sp) { this.next(); name += "="; } }
@@ -949,7 +1105,7 @@ class Parser {
     const parens = this.op("(");
     let params = this.params();
     // `function f int x, int y returns int`: parameters without parentheses, as in constructors
-    if (!parens && !this.kw("returns") && !this.op("=>") && !this.eol()) {
+    if (!parens && !this.kw("returns") && !this.op("=>") && !this.op("{") && !this.eol()) {
       for (;;) {
         const type = this.type();
         if (!this.is("id") || this.kw("returns")) throw this.err(`expected a parameter name after the type '${type.name}' (parameters are written \`type name\`)`);
@@ -968,8 +1124,7 @@ class Parser {
   funcDecl(inClass) {
     const h = this.funcHeader(inClass);
     if (this.accept("op", "=>")) { const e = this.expr(); this.endStmt(); return { k: "Func", ...h, body: [{ k: "Return", value: e, line: h.line }] }; }
-    this.expect("nl");
-    const body = this.block(["end"]); this.expect("kw", "end"); this.endStmt();
+    const body = this.wholeBlock(); this.endStmt();
     return { k: "Func", ...h, body };
   }
   classDecl() {
@@ -978,35 +1133,34 @@ class Parser {
     const bases = []; const ifaces = [];
     if (this.accept("kw", "extends")) { do bases.push(this.type().name); while (this.accept("op", ",")); }
     if (this.accept("kw", "implements")) { do ifaces.push(this.type().name); while (this.accept("op", ",")); }
-    this.expect("nl");
+    const braces = this.openBody();
     const fields = [], methods = [], statics = [], staticMethods = [];
     for (;;) {
-      while (this.is("nl") || this.op(";")) this.next();
-      if (this.kw("end")) break;
-      if (this.is("eof")) throw this.err(`expected 'end' to close class ${name}`);
+      this.skipLines();
+      if (this.kw("end") || this.op("}")) break;
+      if (this.is("eof")) throw this.err(`expected '${braces ? "}" : "end"}' to close class ${name}`);
       // public / private / protected / static / readonly / constructor / destructor are soft keywords
       const mods = new Set();
       for (;;) {
-        if (this.modifierAhead()) { const m = this.next().v; if (m !== "static" && [...mods].some(x => /^(public|private|protected)$/.test(x))) throw this.err("a member has one access modifier"); mods.add(m); continue; }
+        if (this.modifierAhead()) { const m = this.next().v.toLowerCase(); if (m !== "static" && [...mods].some(x => /^(public|private|protected)$/.test(x))) throw this.err("a member has one access modifier"); mods.add(m); continue; }
         if (this.kw("readonly")) { mods.add(this.next().v); continue; }
         break;
       }
-      const t = this.peek();
-      if (t.t === "id" && (t.v === "constructor" || t.v === "destructor") &&
-          (this.op("(", 1) || this.is("nl", undefined, 1) || this.is("eof", undefined, 1) || this.is("id", undefined, 1))) {
-        if (mods.has("static") || mods.has("readonly")) throw this.err(`'${mods.has("static") ? "static" : "readonly"}' does not apply to ${t.v}s`);
-        const dtor = t.v === "destructor", line = this.line(this.next());
+      if (this.softAny(["constructor", "destructor"]) &&
+          (this.op("(", 1) || this.op("{", 1) || this.eol(1) || this.is("id", undefined, 1))) {
+        const special = this.peek().v.toLowerCase();
+        if (mods.has("static") || mods.has("readonly")) throw this.err(`'${mods.has("static") ? "static" : "readonly"}' does not apply to ${special}s`);
+        const dtor = special === "destructor", line = this.line(this.next());
         let params = [];
         if (this.op("(")) params = this.params();
-        else if (!this.eol()) {
+        else if (!this.eol() && !this.op("{")) {
           for (;;) { const type = this.type(), pname = this.name(); let def = null; if (this.accept("op", "=")) def = this.expr(); params.push({ name: pname, type, def }); if (!this.accept("op", ",")) break; }
         }
         if (dtor && params.length) throw this.err("a destructor takes no parameters");
-        if (this.kw("returns")) throw this.err(`${t.v}s cannot return a value`);
-        this.expect("nl");
-        const body = this.block(["end"]); this.expect("kw", "end"); this.endStmt();
+        if (this.kw("returns")) throw this.err(`${special}s cannot return a value`);
+        const body = this.wholeBlock(); this.endStmt();
         const mname = dtor ? "$destroy" : "init";
-        if (methods.some(m => m.name === mname)) throw this.err(`class ${name} already has a ${t.v}`);
+        if (methods.some(m => m.name === mname)) throw this.err(`class ${name} already has a ${special}`);
         methods.push({ k: "Func", name: mname, params, ret: null, tparams: [], line, body, mods });
         continue;
       }
@@ -1034,7 +1188,7 @@ class Parser {
       this.endStmt();
       fields.push({ name: fname, type, def, mods, line: this.line(ftk) });
     }
-    this.expect("kw", "end"); this.endStmt();
+    this.closeBody(braces); this.endStmt();
     return { k: "Class", name, tparams, bases, ifaces, fields, methods, statics, staticMethods, line: this.line(ctk) };
   }
   ifaceDecl() {
@@ -1042,30 +1196,29 @@ class Parser {
     const name = this.name(); this.skipTypeParams();
     const bases = [];
     if (this.accept("kw", "extends")) { do bases.push(this.type().name); while (this.accept("op", ",")); }
-    this.expect("nl");
-    const sigs = [];
+    const braces = this.openBody(), sigs = [];
     for (;;) {
-      while (this.is("nl")) this.next();
-      if (this.kw("end")) break;
-      if (this.is("eof")) throw this.err(`expected 'end' to close interface ${name}`);
+      this.skipLines();
+      if (this.kw("end") || this.op("}")) break;
+      if (this.is("eof")) throw this.err(`expected '${braces ? "}" : "end"}' to close interface ${name}`);
       sigs.push(this.funcHeader().name); this.endStmt();
     }
-    this.expect("kw", "end"); this.endStmt();
+    this.closeBody(braces); this.endStmt();
     return { k: "Interface", name, bases, sigs };
   }
   enumDecl() {
     this.next();
-    const name = this.name(); this.expect("nl");
+    const name = this.name(), braces = this.openBody();
     const members = [];
     for (;;) {
       while (this.is("nl") || this.op(",")) this.next();
-      if (this.kw("end")) break;
-      if (this.is("eof")) throw this.err(`expected 'end' to close enum ${name}`);
+      if (this.kw("end") || this.op("}")) break;
+      if (this.is("eof")) throw this.err(`expected '${braces ? "}" : "end"}' to close enum ${name}`);
       const m = this.name();
       const fields = this.op("(") ? this.params() : null;
       members.push({ name: m, fields });
     }
-    this.expect("kw", "end"); this.endStmt();
+    this.closeBody(braces); this.endStmt();
     return { k: "Enum", name, members };
   }
   compDecl(isVoid = false) {
@@ -1105,143 +1258,92 @@ class Parser {
     const save = this.p, line = this.line();
     this.next();
     let cond = null;
-    try { cond = this.expr(); } catch (e) { if (!(e instanceof CompileError) || e.fatal) throw e; }
-    if (cond && this.is("id", "run")) {
-      this.next();
-      const body = this.runBody();
-      const after = this.p;
-      while (this.is("nl") || this.op(";")) this.next();
-      if (this.kw("else")) {
-        this.next();
-        if (this.runs()) { const otherwise = this.runBody(); this.endStmt(); return { k: "When", cond, body, otherwise, line }; }
-      }
-      this.p = after; this.endStmt();
-      return { k: "When", cond, body, otherwise: null, line };
-    }
-    if (cond && this.kw("do")) {
-      this.next();
-      const body = this.block(["else", "end"]);
+    try { this.skipLines(); if (!this.kw("do")) cond = this.expr(); } catch (e) { if (!(e instanceof CompileError) || e.fatal) throw e; }
+    if (cond && this.toBody()) {
+      const [body, closed] = this.conditionBody();
       let otherwise = null;
-      if (this.accept("kw", "else")) {
-        if (this.runs()) { otherwise = this.runBody(); this.endStmt(); return { k: "When", cond, body, otherwise, line }; }
-        this.expect("kw", "do");
-        otherwise = this.block(["end"]);
-      }
-      this.expect("kw", "end"); this.endStmt();
+      if (closed ? this.elseFollows(false) : this.accept("kw", "else")) otherwise = this.elseBody();
+      else { if (!closed) this.expect("kw", "end"); this.endStmt(); }
       return { k: "When", cond, body, otherwise, line };
     }
     this.p = save;
     return null;
   }
   // `run` (a soft keyword) introduces a one-call body: `if/while/for ... run call`, no `end`.
-  runs() { if (!this.is("id", "run")) return false; this.next(); return true; }
+  runs() { if (!this.soft("run")) return false; this.next(); return true; }
   runBody() {
+    this.skipLines();
     const tk = this.peek(), usage = "'run' expects a function call, such as 'run greet()'";
     if (this.eol()) throw this.err(usage, tk);
     if (tk.t === "kw" && !/^(inst|super|attr)$/.test(tk.v) && !(tk.v === "function" && this.op("(", 1)))
       throw this.err(`${usage}, not '${tk.v}'`, tk);
     let e = this.outerExpr();
-    if (this.is("op") && ASSIGN_OPS.has(this.peek().v)) throw this.err(`${usage}; assignments need 'do' ... 'end'`);
+    if (this.is("op") && ASSIGN_OPS.has(this.peek().v)) throw this.err(`${usage}; assignments need 'do' ... 'end' or { ... }`);
     // A bare name or member calls it with no arguments, as a statement does: `run main_loop`.
     if ((e.k === "Ident" || e.k === "Member") && !(tk.t === "op" && tk.v === "("))
       e = { k: "Call", callee: e, args: [], outer: true, line: this.line(tk) };
     if (e.k !== "Call") throw this.err(usage, tk);
     return [{ k: "Expr", e, line: this.line(tk) }];
   }
-  // `if condition run call`; the chain continues with `else run call` or `else if condition run
-  // call`, on the same line or the next. Any other `else` belongs to an enclosing `if ... do`.
-  runIf(branches, cond) {
-    branches.push({ cond, body: this.runBody() });
-    let otherwise = null;
-    for (;;) {
-      const save = this.p;
-      while (this.is("nl") || this.op(";")) this.next();
-      if (this.kw("else")) {
-        const elsePos = this.p;
-        this.next();
-        if (this.runs()) { otherwise = this.runBody(); this.endStmt(); break; }
-        if (this.kw("if") || this.kw("unless")) {
-          const t = this.next();
-          let chained = false;
-          const ifPos = this.p;
-          try { this.expr(); chained = this.is("id", "run"); } catch (e) { if (!(e instanceof CompileError)) throw e; }
-          this.p = ifPos;
-          if (chained) { const c = this.condition(t.v === "unless", this.line(t)); this.next(); branches.push({ cond: c, body: this.runBody() }); continue; }
-        }
-        this.p = elsePos;
-      }
-      this.p = save; this.endStmt(); break;
-    }
-    return { k: "If", branches, otherwise };
-  }
   // `unless c` is `if not (c)`
   condition(negated, line) { const c = this.expr(); return negated ? { k: "Not", e: c, line } : c; }
+  // `if`, and its chain of `else if`: each body is `do ...`, `{ ... }`, or `run call`; only a chain
+  // ending in a `do` body has an `end`.
   ifStmt() {
-    const head = this.next();
     const branches = [];
-    let cond = this.condition(head.v === "unless", this.line(head));
-    if (this.runs()) return this.runIf(branches, cond);
-    this.expect("kw", "do");
-    let body = this.block(["else", "end"]);
-    branches.push({ cond, body });
-    let otherwise = null;
-    while (this.accept("kw", "else")) {
-      if (this.kw("if") || this.kw("unless")) {
-        const t = this.next();
-        cond = this.condition(t.v === "unless", this.line(t));
-        if (this.runs()) { const rest = this.runIf(branches, cond); return rest; }
-        this.expect("kw", "do");
-        branches.push({ cond, body: this.block(["else", "end"]) });
-      } else if (this.runs()) {
-        otherwise = this.runBody(); this.endStmt();
-        return { k: "If", branches, otherwise };
-      } else { this.expect("kw", "do"); otherwise = this.block(["end"]); break; }
+    for (;;) {
+      const head = this.next();
+      this.skipLines();
+      const cond = this.condition(head.v === "unless", this.line(head));
+      const [body, closed] = this.conditionBody();
+      branches.push({ cond, body });
+      if (!(closed ? this.elseFollows(true) : this.accept("kw", "else"))) {
+        if (!closed) this.expect("kw", "end");
+        this.endStmt();
+        return { k: "If", branches, otherwise: null };
+      }
+      const after = this.p;
+      this.skipLines();
+      if (!this.kw("if") && !this.kw("unless")) { this.p = after; return { k: "If", branches, otherwise: this.elseBody() }; }
     }
-    this.expect("kw", "end"); this.endStmt();
-    return { k: "If", branches, otherwise };
   }
   whileStmt() {
-    this.next(); const cond = this.expr();
-    if (this.runs()) { const body = this.runBody(); this.endStmt(); return { k: "While", cond, body }; }
-    this.expect("kw", "do");
-    const body = this.block(["end"]); this.expect("kw", "end"); this.endStmt();
-    return { k: "While", cond, body };
+    this.next(); this.skipLines();
+    const cond = this.expr();
+    return { k: "While", cond, body: this.wholeBody() };
   }
   forStmt() {
-    this.next();
+    this.next(); this.skipLines();
     const names = [this.name()];
     if (this.accept("op", ",")) names.push(this.name());
-    this.expect("kw", "in");
+    this.skipLines(); this.expect("kw", "in"); this.skipLines();
     const iter = this.expr();
-    if (this.runs()) { const body = this.runBody(); this.endStmt(); return { k: "For", names, iter, body }; }
-    this.expect("kw", "do");
-    const body = this.block(["end"]); this.expect("kw", "end"); this.endStmt();
-    return { k: "For", names, iter, body };
+    return { k: "For", names, iter, body: this.wholeBody() };
   }
   matchStmt() {
-    this.next(); const subject = this.expr(); this.expect("nl");
+    this.next(); this.skipLines();
+    const subject = this.expr(), braces = this.openBody();
     const cases = []; let otherwise = null;
     for (;;) {
-      while (this.is("nl")) this.next();
+      this.skipLines();
       if (this.accept("kw", "case")) {
         const pats = [];
         this.noTernary = true;
         try { do pats.push(this.pattern()); while (this.accept("op", ",")); } finally { this.noTernary = false; }
         let guard = null;
         if (this.accept("kw", "if")) guard = this.expr();
-        this.expect("kw", "do");
-        cases.push({ pats, guard, body: this.block(["case", "else", "end"]) });
-      } else if (this.accept("kw", "else")) { this.expect("kw", "do"); otherwise = this.block(["end"]); }
+        cases.push({ pats, guard, body: this.doBody(["case", "else", "end"], true)[0] });
+      } else if (this.accept("kw", "else")) otherwise = this.doBody(["end"])[0];
       else break;
     }
-    this.expect("kw", "end"); this.endStmt();
+    this.closeBody(braces); this.endStmt();
     return { k: "Match", subject, cases, otherwise };
   }
   // match as an expression: `case pattern => value` ... `else => value` ... `end`; the cases may
   // share a line
   matchExpr(line) {
     return this.withNL(1, () => {
-      const subject = this.expr();
+      const subject = this.expr(), braces = !!this.accept("op", "{");
       const cases = []; let otherwise = null;
       for (;;) {
         if (this.accept("kw", "case")) {
@@ -1259,7 +1361,7 @@ class Parser {
         } else break;
       }
       if (!cases.length && !otherwise) throw this.err("match requires at least one case");
-      this.expect("kw", "end");
+      this.closeBody(braces);
       return { k: "MatchExpr", subject, cases, otherwise, line };
     });
   }
@@ -1280,7 +1382,9 @@ class Parser {
       const save = this.p;
       const t = this.tryType();
       if (t && t.name !== undefined || (t && (t.arr || t.opt))) {
-        if (this.is("id") && (this.is("kw", "do", 1) || this.is("kw", "if", 1) || this.op(",", 1) || this.op("=>", 1))) {
+        let after = 1;
+        while (this.is("nl", undefined, after)) after++;
+        if (this.is("id") && (this.is("kw", "do", after) || this.op("{", after) || this.is("kw", "if", 1) || this.op(",", 1) || this.op("=>", 1))) {
           return { p: "Type", type: t, bind: this.next().v };
         }
       }
@@ -1324,9 +1428,34 @@ class Parser {
   }
   tryStmt() {
     this.next();
-    const body = this.block(["catch", "finally", "end"]);
+    let closed = false;        // the last part was in braces, so no `end` follows
     const catches = []; let fin = null;
-    while (this.accept("kw", "catch")) {
+    const part = last => {
+      const save = this.p;
+      this.skipLines();
+      closed = !!this.accept("op", "{");
+      if (!closed) this.p = save;
+      const body = this.block(closed ? ["}"] : last ? ["end"] : ["catch", "finally", "end"], false, !closed && !last);
+      if (closed) this.expect("op", "}");
+      return body;
+    };
+    // The next clause. After a complete `try` in braces, one on a later line belongs to an enclosing
+    // `try` without braces unless it has braces itself.
+    const clause = word => {
+      const save = this.p;
+      if (closed) this.skipLines();
+      const sameLine = this.p === save;
+      if (this.kw(word)) {
+        if (!closed || sameLine || !this.catchOpen || !catches.length) return !!this.next();
+        let n = 1;
+        while (!this.eol(n) && !this.op("{", n)) n++;
+        while (this.is("nl", undefined, n)) n++;
+        if (this.op("{", n)) return !!this.next();
+      }
+      this.p = save; return false;
+    };
+    const body = part(false);
+    while (clause("catch")) {
       let type = null, name = null;
       if (this.is("str")) {                           // catch "Name" e
         const tk = this.next();
@@ -1338,11 +1467,12 @@ class Parser {
         this.next(); this.next(); type = this.name(); name = this.name();
       }
       else if (this.is("id")) { const n = this.name(); if (/^[A-Z]/.test(n) && (n === "Error" || ERROR_TYPES.includes(n))) type = n; else name = n; }
-      catches.push({ type, name, body: this.block(["catch", "finally", "end"]) });
+      catches.push({ type, name, body: part(false) });
     }
-    if (!catches.length && !this.is("kw", "finally")) throw this.err("try requires catch or finally");
-    if (this.accept("kw", "finally")) fin = this.block(["end"]);
-    this.expect("kw", "end"); this.endStmt();
+    if (clause("finally")) fin = part(true);
+    else if (!catches.length) throw this.err("try requires catch or finally");
+    if (!closed) this.expect("kw", "end");
+    this.endStmt();
     return { k: "Try", body, catches, fin };
   }
   exprStatement() {
@@ -1390,7 +1520,7 @@ class Parser {
   // An expression that may be an outer call without parentheses:  print a, b   /   f x
   outerExpr() {
     const tk = this.peek();
-    if (tk.t === "id" && tk.v === "spawn" && (this.is("id", undefined, 1) || this.kw("function", 1)) && this.sameLine(0, 1)) return this.expr();
+    if (this.soft("spawn") && (this.is("id", undefined, 1) || this.kw("function", 1)) && this.sameLine(0, 1)) return this.expr();
     if (tk.t === "id" || (tk.t === "kw" && (tk.v === "this" || tk.v === "super"))) {
       const save = this.p;
       let head = this.postfix(this.span(this.primary(), tk.s), true, tk.s);
@@ -1517,7 +1647,7 @@ class Parser {
       case "json": return { k: "JsonLit", v: tk.v };
       case "id":
         if (tk.v === "inst" && this.is("id") && this.line(this.peek()) === line) throw this.err(`'inst' was removed: write this.${this.peek().v}`, tk);
-        if (tk.v === "spawn" && (this.is("id") || this.kw("function")) && this.line(this.peek()) === line) return this.spawn(line);
+        if ((tk.v === "spawn" || (tk.w && tk.v.toLowerCase() === "spawn" && !this.S.names.has(tk.v))) && (this.is("id") || this.kw("function")) && this.line(this.peek()) === line) return this.spawn(line);
         return { k: "Ident", name: tk.v, line };
       case "kw":
         switch (tk.v) {
@@ -1600,10 +1730,7 @@ class Parser {
       const e = this.expr();
       return { k: "Lambda", params, ret, body: [{ k: "Return", value: e, line }], line };
     }
-    const body = this.withNL(0, () => {
-      this.expect("nl");
-      const b = this.block(["end"]); this.expect("kw", "end"); return b;
-    });
+    const body = this.wholeBlock();
     return { k: "Lambda", params, ret, body, line };
   }
   postfix(e, head, s0) {
@@ -1697,7 +1824,7 @@ class Parser {
 
 function parse(text, name) {
   const S = new Source(text, name);
-  const { toks } = tokenize(S, 0, false);
+  const toks = tokenizeSource(S);
   const P = new Parser(S, toks, true);
   return P.program();
 }
@@ -1705,9 +1832,10 @@ function parse(text, name) {
 // `(` and `)` would go. A syntax error ends the list at the statement before it; text that does
 // not tokenize (an unfinished string or tag) gives null.
 function bareCalls(text) {
+  const S = new Source(text, "main.fw");
   let toks;
-  try { toks = tokenize(new Source(text, "main.fw"), 0, false).toks; } catch (e) { return null; }
-  const P = new Parser(new Source(text, "main.fw"), toks, true);
+  try { toks = tokenizeSource(S); } catch (e) { return null; }
+  const P = new Parser(S, toks, true);
   P.bareCalls = [];
   try { P.program(); } catch (e) { if (!(e instanceof CompileError)) throw e; }
   const seen = new Map();
@@ -5002,7 +5130,7 @@ class Session {
   exec(source) { return this.I.run(source, "repl", true); }
 }
 
-const api = { libraries: FW_LIBRARIES, run, parse, bareCalls, Session, Interp, FwElement, FwFunc, Bound, Native, CompileError, formatDiagnostic, compileReport, excerptParts, version: VERSION_NUMBER + " (beta-17) flywheel.js" };
+const api = { libraries: FW_LIBRARIES, run, parse, bareCalls, Session, Interp, FwElement, FwFunc, Bound, Native, CompileError, formatDiagnostic, compileReport, excerptParts, version: VERSION_NUMBER + " (beta-18) flywheel.js" };
 root.Flywheel = api;
 if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof self !== "undefined" ? self : typeof globalThis !== "undefined" ? globalThis : this);
