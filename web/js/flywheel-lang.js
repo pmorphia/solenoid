@@ -24,6 +24,8 @@ const BUILTINS = {
   bool: ["bool(value) returns bool", "Parses \"true\" or \"false\"."],
   char: ["char(value) returns char", "A character from text or a code point."],
 };
+// Keywords only between `import` and a name or path: `import c "lib/x.c"`, `import java java.lang.Math` (--jar).
+const LANGUAGES = new Set(["c", "cxx", "rust", "zig", "java"]);
 const KW = new Set(KEYWORDS), TY = new Set(TYPES), CO = new Set(CONSTANTS);
 
 /* module -> [description, { member: [signature, description] }] */
@@ -454,6 +456,7 @@ const mode = {
       if (wasDot && state.decorator) return "macroName";
       if (wasDot) return stream.peek() === "(" ? "propertyName.function" : "propertyName";
       state.decorator = false;
+      if (after === "import" && wasKeyword && LANGUAGES.has(word) && /^\s+(?!as\b)[A-Za-z_"]/.test(rest)) { state.prev = "kw"; return "keyword"; }
       // Decorators come before `class Name` or `function name` on the same line:
       // `register class Store`, `logged("db") memoize function fib(int n)`.
       if (!KW.has(word) && !CO.has(word) && !TY.has(word) && DECORATES.test(stream.string.slice(stream.pos))) { state.decorator = true; return "macroName"; }
@@ -520,7 +523,7 @@ function stringBody(stream, state) {
 const DECL = /^(\s*)((?:(?:public|private|protected|static|readonly)\s+)*)(?:[\w.]+(?:\([^)]*\))?\s+)*?(function|class|interface|enum|error|component|elements)\s+([\w]+)(.*)$/;
 const VAR = /^(\s*)((?:(?:public|private|protected|static|readonly)\s+)*)(var|const|reactive|computed)\s+(?:[\w<>\[\], .?]+\s+)?([A-Za-z_]\w*)\s*=/;
 const TYPED = /^(\s*)((?:(?:public|private|protected|static|readonly)\s+)*)([A-Za-z_][\w.]*(?:<[^=]*>)?(?:\[\])*\??)\s+([A-Za-z_]\w*)\s*(=.*)?$/;
-const IMPORT = /^\s*import(?:\+\+)?\s+(?:(c|cxx|rust|zig)\s+)?("?)([\w./:*-]+)\2(?:\s+as\s+(\w+))?/;
+const IMPORT = /^\s*import(?:\+\+)?\s+(?:(c|cxx|rust|zig|java)\s+(?!as\b))?("?)([\w./:*-]+)\2(?:\s+as\s+(\w+))?/;
 
 /* The names a Flywheel file declares:
  * [{ name, kind: function|method|class|interface|enum|variable|field|constant|module, line (1-based),
