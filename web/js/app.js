@@ -874,7 +874,7 @@ const RESOURCE_KINDS = [
   { id: "docs", name: "Docs", ext: ["md", "markdown", "txt", "rst", "adoc"] },
   { id: "web", name: "Web", ext: ["html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "svg"] },
   { id: "data", name: "Data", ext: ["json", "jsonc", "toml", "yaml", "yml", "xml", "csv", "tsv", "ini", "conf", "env", "sql", "lock"] },
-  { id: "native", name: "Native code", ext: ["c", "h", "cpp", "cc", "cxx", "hpp", "hh", "rs", "zig"] },
+  { id: "native", name: "Native code", ext: ["c", "h", "cpp", "cc", "cxx", "hpp", "hh", "m", "mm", "rs", "zig", "swift", "f90", "f95", "f03", "f08", "go"] },
   { id: "media", name: "Images and media", ext: ["png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "avif", "mp3", "wav", "ogg", "flac", "mp4", "webm", "mov", "ttf", "otf", "woff", "woff2", "pdf"] },
   { id: "scripts", name: "Scripts", ext: ["sh", "bash", "zsh", "py", "rb", "lua", "pl", "ps1", "bat"] },
   { id: "other", name: "Other", test: () => true },

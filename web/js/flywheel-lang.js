@@ -25,7 +25,7 @@ const BUILTINS = {
   char: ["char(value) returns char", "A character from text or a code point."],
 };
 // Keywords only between `import` and a name or path: `import c "lib/x.c"`, `import java java.lang.Math` (--jar).
-const LANGUAGES = new Set(["c", "cxx", "rust", "zig", "java"]);
+const LANGUAGES = new Set(["c", "cxx", "objc", "rust", "zig", "swift", "fortran", "go", "js", "java"]);
 const KW = new Set(KEYWORDS), TY = new Set(TYPES), CO = new Set(CONSTANTS);
 
 /* module -> [description, { member: [signature, description] }] */
@@ -523,7 +523,7 @@ function stringBody(stream, state) {
 const DECL = /^(\s*)((?:(?:public|private|protected|static|readonly)\s+)*)(?:[\w.]+(?:\([^)]*\))?\s+)*?(function|class|interface|enum|error|component|elements)\s+([\w]+)(.*)$/;
 const VAR = /^(\s*)((?:(?:public|private|protected|static|readonly)\s+)*)(var|const|reactive|computed)\s+(?:[\w<>\[\], .?]+\s+)?([A-Za-z_]\w*)\s*=/;
 const TYPED = /^(\s*)((?:(?:public|private|protected|static|readonly)\s+)*)([A-Za-z_][\w.]*(?:<[^=]*>)?(?:\[\])*\??)\s+([A-Za-z_]\w*)\s*(=.*)?$/;
-const IMPORT = /^\s*import(?:\+\+)?\s+(?:(c|cxx|rust|zig|java)\s+(?!as\b))?("?)([\w./:*-]+)\2(?:\s+as\s+(\w+))?/;
+const IMPORT = /^\s*import(?:\+\+)?\s+(?:(c|cxx|objc|rust|zig|swift|fortran|go|js|java)\s+(?!as\b))?("?)([\w./:*-]+)\2(?:\s+as\s+(\w+))?/;
 
 /* The names a Flywheel file declares:
  * [{ name, kind: function|method|class|interface|enum|variable|field|constant|module, line (1-based),
@@ -555,7 +555,9 @@ function scan(text) {
     let m;
     if ((m = IMPORT.exec(line))) {
       const path = m[3].replace(/\.\*$/, "");
-      const base = path.split(/[./]/).filter(Boolean).pop().replace(/\.(fw|fly)$/, "");
+      // "lib/words.go" is named words; java.util.List, List.
+      const file = m[2] && (m[1] !== "java") ? path.replace(/\.\w+$/, "") : path;
+      const base = (file || path).split(/[./]/).filter(Boolean).pop() || path;
       out.push({ name: m[4] || base, kind: "module", line: i + 1, detail: trimmed, module: path, wildcard: /\.\*$/.test(m[3]), native: m[1] || "" });
     } else if ((m = DECL.exec(line))) {
       const kind = m[3] === "function" ? (top && (top.kind === "class" || top.kind === "interface") ? "method" : "function") : (m[3] === "error" ? "class" : m[3]);
