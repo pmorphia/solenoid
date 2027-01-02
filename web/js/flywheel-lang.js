@@ -457,6 +457,9 @@ const mode = {
       if (wasDot) return stream.peek() === "(" ? "propertyName.function" : "propertyName";
       state.decorator = false;
       if (after === "import" && wasKeyword && LANGUAGES.has(word) && /^\s+(?!as\b)[A-Za-z_"]/.test(rest)) { state.prev = "kw"; return "keyword"; }
+      // `extend module.path.Class` on its own line; elsewhere `extend` is a name.
+      if (word === "extend" && !stream.string.slice(0, stream.start).trim() && /^\s+(?=[.@]|[A-Za-z_]\w*\.)[.@]*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*(?:[#;].*)?$/.test(rest)) { state.prev = "kw"; return "keyword"; }
+      if (word === "self" && !/^\s*=(?!=)/.test(rest)) return "self";
       // Decorators come before `class Name` or `function name` on the same line:
       // `register class Store`, `logged("db") memoize function fib(int n)`.
       if (!KW.has(word) && !CO.has(word) && !TY.has(word) && DECORATES.test(stream.string.slice(stream.pos))) { state.decorator = true; return "macroName"; }

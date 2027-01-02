@@ -1,7 +1,7 @@
 [package]
 name = "solenoid"
 author = "polymorphia"
-version = "2.6"
+version = "2.7"
 description = "A smart IDE for Flywheel and general development, in a window or the browser"
 main = "solenoid.fw"
 license = "MIT"
